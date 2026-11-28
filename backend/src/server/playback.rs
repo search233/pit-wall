@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{MissedTickBehavior, interval};
+use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
 mod live;
@@ -72,6 +73,8 @@ pub enum PlaybackError {
     Unavailable,
     #[error("{0}")]
     InvalidRecording(String),
+    #[error("recording load superseded by a newer source selection")]
+    LoadSuperseded,
     #[error("operation unavailable in the current source mode")]
     WrongMode,
     #[error("invalid SignalR configuration")]
@@ -81,7 +84,8 @@ pub enum PlaybackError {
 type Reply = Result<PlaybackStatus, PlaybackError>;
 
 enum Command {
-    Load(PathBuf),
+    PrepareLoad(PathBuf, CancellationToken),
+    InstallReplay(Box<Session>, CancellationToken),
     StartLive(Option<PathBuf>),
     StopLive,
     Shutdown,
@@ -118,6 +122,7 @@ impl Playback {
                 ring,
                 source: Source::Replay(None),
                 config,
+                pending_load: None,
             }
             .run(receiver),
         );
@@ -144,7 +149,17 @@ impl Playback {
     }
 
     pub async fn load(&self, path: PathBuf) -> Reply {
-        self.request(Command::Load(path)).await
+        let ticket = CancellationToken::new();
+        self.request(Command::PrepareLoad(path.clone(), ticket.clone()))
+            .await?;
+        // Keep the active source and its control queue running during validation.
+        let session = tokio::select! {
+            biased;
+            () = ticket.cancelled() => return Err(PlaybackError::LoadSuperseded),
+            result = Session::open(path) => result.map_err(invalid_recording)?,
+        };
+        self.request(Command::InstallReplay(Box::new(session), ticket))
+            .await
     }
     pub async fn play(&self) -> Reply {
         self.request(Command::Play).await
@@ -228,9 +243,10 @@ impl Session {
             .replay
             .restore_through(ms, |frame| {
                 let frame_ms = frame.timestamp_ms;
-                self.machine.apply(frame)?;
+                if self.machine.apply_recorded(frame)? {
+                    self.dirty = true;
+                }
                 self.last_frame_ms = frame_ms;
-                self.dirty = true;
                 Ok(())
             })
             .await;
@@ -272,12 +288,19 @@ impl Session {
             }
         };
         let time = frame.timestamp_ms;
-        if let Err(error) = self.machine.apply(frame) {
-            self.fail(error);
-            self.publish(ring).await;
-        } else {
-            self.last_frame_ms = time;
-            self.dirty = true;
+        let revision = self.machine.session_revision();
+        match self.machine.apply_recorded(frame) {
+            Ok(applied) => {
+                if self.machine.session_revision() != revision {
+                    ring.clear().await;
+                }
+                self.last_frame_ms = time;
+                self.dirty |= applied;
+            }
+            Err(error) => {
+                self.fail(error);
+                self.publish(ring).await;
+            }
         }
     }
 }
@@ -291,6 +314,7 @@ struct Actor {
     ring: DelayRing,
     source: Source,
     config: Option<SignalRConfig>,
+    pending_load: Option<CancellationToken>,
 }
 
 impl Actor {
@@ -340,7 +364,18 @@ impl Actor {
         Ok(())
     }
 
-    async fn load(&mut self, path: PathBuf) -> Result<(), PlaybackError> {
+    fn cancel_load(&mut self) {
+        if let Some(ticket) = self.pending_load.take() {
+            ticket.cancel();
+        }
+    }
+
+    async fn prepare_load(
+        &mut self,
+        path: PathBuf,
+        ticket: CancellationToken,
+    ) -> Result<(), PlaybackError> {
+        self.cancel_load();
         // When playing back the file we are still writing, finish its Zstd
         // member first. For unrelated inputs validate before giving up live.
         if let Source::Live(s) = &self.source
@@ -359,10 +394,7 @@ impl Actor {
                 self.stop_live_if_active().await?;
             }
         }
-        let session = Session::open(path).await.map_err(invalid_recording)?;
-        self.stop_live_if_active().await?;
-        self.ring.clear().await;
-        self.source = Source::Replay(Some(Box::new(session)));
+        self.pending_load = Some(ticket);
         Ok(())
     }
 
@@ -396,12 +428,27 @@ impl Actor {
 
     async fn handle(&mut self, command: Command) -> Reply {
         match command {
-            Command::Load(path) => self.load(path).await?,
-            Command::StartLive(path) => self.start_live(path).await?,
+            Command::PrepareLoad(path, ticket) => self.prepare_load(path, ticket).await?,
+            Command::InstallReplay(session, ticket) => {
+                if ticket.is_cancelled() {
+                    return Err(PlaybackError::LoadSuperseded);
+                }
+                self.pending_load.take();
+                self.stop_live_if_active().await?;
+                self.ring.clear().await;
+                self.source = Source::Replay(Some(session));
+            }
+            Command::StartLive(path) => {
+                self.start_live(path).await?;
+                self.cancel_load();
+            }
             Command::StopLive if !matches!(self.source, Source::Live(_)) => {
                 return Err(PlaybackError::WrongMode);
             }
-            Command::StopLive | Command::Shutdown => self.stop_live_if_active().await?,
+            Command::StopLive | Command::Shutdown => {
+                self.cancel_load();
+                self.stop_live_if_active().await?;
+            }
             Command::Status => {}
             Command::Play => {
                 let ring = self.ring.clone();
@@ -625,6 +672,91 @@ mod tests {
         ));
         let loaded = p.load(fixture()).await?;
         assert_eq!((loaded.position_ms, loaded.buffered_frames), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preparing_a_replay_keeps_live_controls_responsive_and_stop_supersedes_it() -> Result<()>
+    {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let config = SignalRConfig::new(
+            &format!("http://{}/signalrcore", listener.local_addr()?),
+            None,
+        )?;
+        let playback = Playback::with_signalr(DelayRing::default(), config);
+        let output = tempfile::tempdir()?;
+        playback
+            .start_live(Some(output.path().join("live.zst")))
+            .await?;
+        let mut load = std::pin::pin!(playback.load(fixture()));
+        // Submit the load but withhold its file-validation poll.
+        assert!(futures_util::poll!(&mut load).is_pending());
+        let status = playback.status().await?;
+        assert_eq!(status.mode, SourceMode::Live);
+        assert!(status.recording);
+        assert_eq!(playback.stop_live().await?.phase, PlaybackPhase::Ended);
+        assert!(matches!(load.await, Err(PlaybackError::LoadSuperseded)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bad_recorded_telemetry_does_not_block_play_or_seek() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("telemetry.zst");
+        let rows = [
+            json!({"timestamp_ms":0, "topic":"LapCount", "payload":{"CurrentLap":1}}),
+            json!({"timestamp_ms":1, "topic":"CarData.z", "payload":"corrupt"}),
+            json!({"timestamp_ms":2, "topic":"LapCount", "payload":{"CurrentLap":2}}),
+            json!({"timestamp_ms":3, "topic":"Position.z", "payload":"corrupt"}),
+        ];
+        let jsonl = rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, zstd::encode_all(jsonl.as_bytes(), 1)?)?;
+        let ring = DelayRing::default();
+        let playback = Playback::new(ring.clone());
+        playback.load(path).await?;
+        playback.play().await?;
+        timeout(Duration::from_secs(3), async {
+            let mut poll = interval(Duration::from_millis(5));
+            loop {
+                poll.tick().await;
+                let status = playback.status().await?;
+                if status.phase == PlaybackPhase::Ended {
+                    assert_eq!(status.position_ms, 3);
+                    return Ok::<_, PlaybackError>(());
+                }
+                assert_ne!(status.phase, PlaybackPhase::Failed);
+            }
+        })
+        .await??;
+        let final_state = ring
+            .get_at_delay(0)
+            .await
+            .context("missing final snapshot")?;
+        assert_eq!(
+            (final_state.sequence, final_state.state.current_lap),
+            (2, Some(2))
+        );
+        playback.seek(1).await?;
+        assert_eq!(
+            ring.get_at_delay(0)
+                .await
+                .context("missing early state")?
+                .state
+                .current_lap,
+            Some(1)
+        );
+        playback.seek(3).await?;
+        assert_eq!(
+            ring.get_at_delay(0)
+                .await
+                .context("missing rebuilt state")?
+                .state,
+            final_state.state
+        );
         Ok(())
     }
 

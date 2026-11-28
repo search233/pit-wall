@@ -50,7 +50,9 @@ struct ApiError(StatusCode, String);
 impl From<PlaybackError> for ApiError {
     fn from(error: PlaybackError) -> Self {
         let status = match error {
-            PlaybackError::NoRecording | PlaybackError::WrongMode => StatusCode::CONFLICT,
+            PlaybackError::NoRecording
+            | PlaybackError::WrongMode
+            | PlaybackError::LoadSuperseded => StatusCode::CONFLICT,
             PlaybackError::InvalidRecording(_) => StatusCode::UNPROCESSABLE_ENTITY,
             PlaybackError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             PlaybackError::LiveConfiguration => StatusCode::INTERNAL_SERVER_ERROR,

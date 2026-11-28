@@ -24,6 +24,13 @@ pub struct SetDelay {
     pub delay_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum TimelineReset {
+    TimelineReset,
+}
+
 #[derive(Deserialize, TS)]
 #[ts(export)]
 struct LiveQuery {
@@ -31,6 +38,8 @@ struct LiveQuery {
     delay_ms: u64,
     #[serde(default)]
     confirm_delay: bool,
+    #[serde(default)]
+    timeline_resets: bool,
 }
 
 pub fn router(ring: DelayRing) -> Router {
@@ -45,12 +54,12 @@ async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, &'static str)> {
     // A delayed viewer can select its cursor before receiving its very first frame.
-    let (initial_delay, confirm_delay) = match uri.query() {
-        None | Some("") => (0, false),
+    let (initial_delay, confirm_delay, timeline_resets) = match uri.query() {
+        None | Some("") => (0, false, false),
         Some(_) => {
             let query = Query::<LiveQuery>::try_from_uri(&uri)
                 .map_err(|_| (StatusCode::BAD_REQUEST, INVALID_DELAY))?;
-            (query.delay_ms, query.confirm_delay)
+            (query.delay_ms, query.confirm_delay, query.timeline_resets)
         }
     };
     if initial_delay > MAX_DELAY_MS {
@@ -60,7 +69,9 @@ async fn upgrade(
         .max_message_size(1024)
         .max_frame_size(1024)
         .on_upgrade(move |socket| async move {
-            if let Err(error) = live(socket, ring, initial_delay, confirm_delay).await {
+            if let Err(error) =
+                live(socket, ring, initial_delay, confirm_delay, timeline_resets).await
+            {
                 tracing::debug!(%error, "live WebSocket disconnected");
             }
         }))
@@ -71,7 +82,10 @@ async fn live(
     ring: DelayRing,
     mut delay_ms: u64,
     confirm_delay: bool,
+    timeline_resets: bool,
 ) -> Result<()> {
+    let mut resets = ring.subscribe_resets();
+    let mut generation = *resets.borrow_and_update();
     let mut ticker = interval(PUSH_PERIOD);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -102,9 +116,16 @@ async fn live(
                 Some(Message::Close(_)) | None => return Ok(()),
                 Some(Message::Ping(_) | Message::Pong(_)) => continue,
             },
+            _ = resets.changed(), if timeline_resets => {},
             _ = ticker.tick() => {}
         }
-        if let Some(frame) = ring.get_at_delay(delay_ms).await {
+        let (selected_generation, frame) = ring.select(delay_ms).await;
+        if timeline_resets && selected_generation != generation {
+            let reset = serde_json::to_string(&TimelineReset::TimelineReset)?;
+            socket.send(Message::Text(reset.into())).await?;
+            generation = selected_generation;
+        }
+        if let Some(frame) = frame {
             let text = serde_json::to_string(frame.as_ref())?;
             drop(frame);
             socket.send(Message::Text(text.into())).await?;

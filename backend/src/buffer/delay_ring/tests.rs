@@ -35,20 +35,26 @@ async fn submillisecond_cutoffs_never_select_a_later_frame() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn idle_reads_evict_frames_strictly_older_than_180_seconds() {
+async fn maximum_delay_uses_its_predecessor_and_paused_viewers_keep_the_final_frame() {
     let ring = DelayRing::default();
     let first = frame(1);
     let weak = Arc::downgrade(&first);
     ring.push(first).await;
-    advance(RETENTION).await;
+    advance(Duration::from_millis(200)).await;
+    ring.push(frame(2)).await;
+    advance(RETENTION - Duration::from_millis(170)).await;
     assert_eq!(
         ring.get_at_delay(MAX_DELAY_MS).await.map(|f| f.sequence),
         Some(1)
     );
-    advance(Duration::from_nanos(1)).await;
-    assert!(ring.get_at_delay(0).await.is_none());
+    advance(RETENTION).await;
+    assert_eq!(ring.get_at_delay(0).await.map(|f| f.sequence), Some(2));
+    assert_eq!(
+        ring.get_at_delay(MAX_DELAY_MS).await.map(|f| f.sequence),
+        Some(2)
+    );
     assert!(weak.upgrade().is_none());
-    assert!(ring.is_empty().await);
+    assert_eq!(ring.len().await, 1);
 }
 
 #[tokio::test(start_paused = true)]

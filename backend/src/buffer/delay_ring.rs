@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, watch};
 use tokio::time::Instant;
 
 use crate::state::PitWallFrame;
@@ -19,17 +19,16 @@ struct TimestampedFrame {
 #[derive(Clone, Debug, Default)]
 pub struct DelayRing {
     frames: Arc<RwLock<VecDeque<TimestampedFrame>>>,
+    generation: watch::Sender<u64>,
 }
 
 fn evict_expired(frames: &mut VecDeque<TimestampedFrame>, now: Instant) {
+    // Keep the last frame at or before the cutoff until its successor is eligible.
     while frames
-        .front()
-        .is_some_and(|first| now.duration_since(first.ingested_at) > RETENTION)
+        .get(1)
+        .is_some_and(|next| now.duration_since(next.ingested_at) >= RETENTION)
     {
         frames.pop_front();
-    }
-    if frames.is_empty() {
-        frames.shrink_to_fit();
     }
 }
 
@@ -54,19 +53,35 @@ impl DelayRing {
     /// Get the newest snapshot at or before the client's cutoff. An empty
     /// result permits a connection to wait for history without leaking newer data.
     pub async fn get_at_delay(&self, delay_ms: u64) -> Option<Arc<PitWallFrame>> {
-        if delay_ms > MAX_DELAY_MS {
-            return None;
-        }
+        self.select(delay_ms).await.1
+    }
+
+    pub(crate) fn subscribe_resets(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    pub(crate) async fn select(&self, delay_ms: u64) -> (u64, Option<Arc<PitWallFrame>>) {
         let (frames, now) = self.read_window().await;
-        let cutoff = now.checked_sub(Duration::from_millis(delay_ms))?;
-        let after = frames.partition_point(|entry| entry.ingested_at <= cutoff);
-        frames
-            .get(after.checked_sub(1)?)
-            .map(|entry| Arc::clone(&entry.frame))
+        let generation = *self.generation.borrow();
+        if delay_ms > MAX_DELAY_MS {
+            return (generation, None);
+        }
+        let frame = now
+            .checked_sub(Duration::from_millis(delay_ms))
+            .and_then(|cutoff| {
+                let after = frames.partition_point(|entry| entry.ingested_at <= cutoff);
+                frames
+                    .get(after.checked_sub(1)?)
+                    .map(|entry| Arc::clone(&entry.frame))
+            });
+        (generation, frame)
     }
 
     pub async fn clear(&self) {
-        *self.frames.write().await = VecDeque::new();
+        let mut frames = self.frames.write().await;
+        *frames = VecDeque::new();
+        self.generation
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     pub async fn len(&self) -> usize {
@@ -83,8 +98,8 @@ impl DelayRing {
         let frames = self.frames.read().await;
         let now = Instant::now();
         if frames
-            .front()
-            .is_none_or(|first| now.duration_since(first.ingested_at) <= RETENTION)
+            .get(1)
+            .is_none_or(|next| now.duration_since(next.ingested_at) < RETENTION)
         {
             return (frames, now);
         }

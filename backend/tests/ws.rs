@@ -160,6 +160,35 @@ async fn missing_history_never_falls_forward_and_bad_delays_are_rejected() -> Re
 }
 
 #[tokio::test(start_paused = true)]
+async fn reset_reaches_all_opted_in_viewers_before_any_new_timeline_frame() -> Result<()> {
+    with_frozen_io(async {
+        let ring = DelayRing::default();
+        ring.push(frame(42)).await;
+        advance(Duration::from_secs(10)).await;
+        let url = listen(ring.clone()).await?;
+        let (mut current, _) =
+            connect_async(format!("{url}?delay_ms=0&timeline_resets=true")).await?;
+        let (mut delayed, _) =
+            connect_async(format!("{url}?delay_ms=5000&timeline_resets=true")).await?;
+        assert_eq!(sequence(&mut current).await?, 42);
+        assert_eq!(sequence(&mut delayed).await?, 42);
+
+        ring.clear().await;
+        for client in [&mut current, &mut delayed] {
+            let reset: serde_json::Value = serde_json::from_str(receive(client).await?.to_text()?)?;
+            assert_eq!(reset, serde_json::json!({"type": "timeline_reset"}));
+        }
+        ring.push(frame(1)).await;
+        advance(Duration::from_millis(200)).await;
+        assert_eq!(sequence(&mut current).await?, 1);
+        delayed.send(Message::Ping(Vec::new().into())).await?;
+        assert!(matches!(receive(&mut delayed).await?, Message::Pong(_)));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn opt_in_cursor_ack_precedes_new_frames_even_when_history_is_empty() -> Result<()> {
     let ring = DelayRing::default();
     ring.push(frame(8)).await;
