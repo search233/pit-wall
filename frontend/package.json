@@ -1,6 +1,6 @@
 {
   "name": "pit-wall-frontend",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -25,5 +25,6 @@
     "typescript": "^7.0.2",
     "vite": "^8.4.0",
     "vitest": "^5.1.2"
-  }
+  },
+  "license": "MIT"
 }

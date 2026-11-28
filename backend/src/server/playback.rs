@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -191,10 +190,6 @@ struct Session {
 
 impl Session {
     async fn open(path: PathBuf) -> anyhow::Result<Self> {
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .with_context(|| format!("opening {}", path.display()))?;
-        anyhow::ensure!(metadata.is_file(), "expected a regular recording file");
         let mut replay = Replay::open(&path).await?;
         let duration_ms = replay.duration_ms().await?;
         let phase = if replay.prime().await? {

@@ -1,8 +1,12 @@
 [package]
 name = "pit-wall-backend"
-version = "0.1.0"
+version = "0.1.0-beta.1"
+license = "MIT"
 edition = "2024"
 publish = false
+
+[features]
+portable = []
 
 [dependencies]
 anyhow = "1"

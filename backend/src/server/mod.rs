@@ -22,6 +22,8 @@
 //! or seek starts a new delay window.
 
 pub mod api;
+#[cfg(feature = "portable")]
+mod assets;
 pub mod playback;
 pub mod ws;
 
@@ -39,8 +41,8 @@ pub fn router() -> Router {
 pub fn service() -> (Router, Playback) {
     let ring = DelayRing::default();
     let playback = Playback::new(ring.clone());
-    (
-        api::router(playback.clone()).merge(ws::router(ring)),
-        playback,
-    )
+    let router = api::router(playback.clone()).merge(ws::router(ring));
+    #[cfg(feature = "portable")]
+    let router = router.fallback_service(axum::routing::get(assets::serve));
+    (router, playback)
 }

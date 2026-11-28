@@ -1,0 +1,123 @@
+name: Build Windows release executable
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*-beta.*'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require a release tag
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag || ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+            echo "::error::Run this workflow on an existing vX.Y.Z or vX.Y.Z-beta.N tag."
+            exit 1
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Match the tag to the project version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $backend = $metadata.packages | Where-Object name -eq 'pit-wall-backend'
+          $frontend = Get-Content -Raw frontend/package.json | ConvertFrom-Json
+          if ("v$($backend.version)" -cne $env:GITHUB_REF_NAME -or "v$($frontend.version)" -cne $env:GITHUB_REF_NAME) {
+            throw 'The release tag must match the backend and frontend versions.'
+          }
+
+      - name: Test and build the web app
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Check formatting, lint and test both backend configurations
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets --features portable -- -D warnings
+          cargo test --locked --workspace --features portable
+
+      - name: Build the standalone executable
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          cargo build --locked --release -p pit-wall-backend --features portable --target x86_64-pc-windows-msvc
+          cp target/x86_64-pc-windows-msvc/release/pit-wall-backend.exe PitWall.exe
+
+      - name: Test the executable outside the checkout
+        shell: pwsh
+        run: ./scripts/test-windows-package.ps1 -ExecutablePath ./PitWall.exe
+
+      - name: Upload the tested executable
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: PitWall-windows-x64-unsigned
+          path: PitWall.exe
+          if-no-files-found: error
+
+  publish-beta:
+    needs: windows-x64
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.ref_name, '-beta.')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download the tested executable
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GH_REPO" --name PitWall-windows-x64-unsigned
+
+      - name: Publish the unsigned preview
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          title="Pit Wall $tag · Windows x64 未签名测试版"
+          notes="$RUNNER_TEMP/windows-beta-notes.md"
+          cat > "$notes" <<EOF
+          [直接下载 PitWall.exe（Windows x64）]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag/PitWall.exe)
+
+          双击运行后，维修墙会在默认浏览器打开。程序内置 3 秒演示回放，可点击「播放」体验。
+
+          **此测试版未进行 Windows 代码签名。** Windows SmartScreen 可能显示「未知发布者」，应用程序控制策略也可能阻止启动。请保留设备现有的安全设置。
+          EOF
+
+          if existing=$(gh release view "$tag" --json isDraft,isPrerelease,assets); then
+            jq -e '.isPrerelease' <<< "$existing" >/dev/null || { echo 'A different release already uses this tag.'; exit 1; }
+            if jq -e '.assets | length == 1 and .[0].name == "PitWall.exe" and .[0].state == "uploaded"' <<< "$existing" >/dev/null; then
+              if jq -e '.isDraft | not' <<< "$existing" >/dev/null; then
+                echo 'The preview is already published.'
+                exit 0
+              fi
+            elif jq -e '.isDraft and (.assets | length == 0)' <<< "$existing" >/dev/null; then
+              gh release upload "$tag" ./PitWall.exe
+            else
+              echo 'Existing release assets require review.'
+              exit 1
+            fi
+            gh release edit "$tag" --draft=false --prerelease --latest=false --title "$title" --notes-file "$notes"
+          else
+            gh release create "$tag" ./PitWall.exe --verify-tag --prerelease --latest=false --title "$title" --notes-file "$notes"
+          fi

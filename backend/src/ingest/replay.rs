@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use async_compression::tokio::bufread::ZstdDecoder;
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
@@ -132,9 +132,36 @@ impl ReplayControl {
 /// full Base64-encoded 32 MiB telemetry batch plus its recording envelope.
 pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+type Decoded<R> = BufReader<ZstdDecoder<BufReader<R>>>;
+
+fn decode<R: AsyncRead + Unpin>(source: R) -> Decoded<R> {
+    let mut decoder = ZstdDecoder::new(BufReader::new(source));
+    decoder.multiple_members(true);
+    BufReader::new(decoder)
+}
+
+#[cfg(feature = "portable")]
+const SAMPLE: &[u8] = include_bytes!("../../../fixtures/session.jsonl.zst");
+
+enum RecordingReader {
+    File(Decoded<File>),
+    #[cfg(feature = "portable")]
+    Sample(Decoded<&'static [u8]>),
+}
+
+impl RecordingReader {
+    fn stream(&mut self) -> &mut (dyn AsyncBufRead + Send + Unpin) {
+        match self {
+            Self::File(reader) => reader,
+            #[cfg(feature = "portable")]
+            Self::Sample(reader) => reader,
+        }
+    }
+}
+
 /// Unpaced streaming reader for offline race-state and strategy queries.
 pub struct Recording {
-    reader: BufReader<ZstdDecoder<BufReader<File>>>,
+    reader: RecordingReader,
     // next_event can cancel a read when a control command wins the select.
     line: Vec<u8>,
     line_number: usize,
@@ -144,17 +171,24 @@ pub struct Recording {
 impl Recording {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        let metadata = tokio::fs::metadata(path).await;
+        #[cfg(feature = "portable")]
+        if path == Path::new("fixtures/session.jsonl.zst")
+            && matches!(&metadata, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(Self::new(RecordingReader::Sample(decode(SAMPLE))));
+        }
+        let metadata = metadata.with_context(|| format!("opening {}", path.display()))?;
+        ensure!(metadata.is_file(), "expected a regular recording file");
         let file = File::open(path)
             .await
             .with_context(|| format!("opening {}", path.display()))?;
-        Ok(Self::new(file))
+        Ok(Self::new(RecordingReader::File(decode(file))))
     }
 
-    fn new(file: File) -> Self {
-        let mut decoder = ZstdDecoder::new(BufReader::new(file));
-        decoder.multiple_members(true);
+    fn new(reader: RecordingReader) -> Self {
         Self {
-            reader: BufReader::new(decoder),
+            reader,
             line: Vec::new(),
             line_number: 0,
             previous_ms: None,
@@ -164,10 +198,16 @@ impl Recording {
     async fn rewind(&mut self) -> Result<()> {
         // Start a fresh decoder on the same open recording, even if a download
         // has since atomically replaced the path on disk.
-        let compressed = self.reader.get_mut().get_mut();
-        compressed.rewind().await?;
-        let file = compressed.get_ref().try_clone().await?;
-        *self = Self::new(file);
+        let reader = match &mut self.reader {
+            RecordingReader::File(reader) => {
+                let compressed = reader.get_mut().get_mut();
+                compressed.rewind().await?;
+                RecordingReader::File(decode(compressed.get_ref().try_clone().await?))
+            }
+            #[cfg(feature = "portable")]
+            RecordingReader::Sample(_) => RecordingReader::Sample(decode(SAMPLE)),
+        };
+        *self = Self::new(reader);
         Ok(())
     }
 
@@ -178,7 +218,8 @@ impl Recording {
     async fn read_frame_with_limit(&mut self, limit: usize) -> Result<Option<RawFrame>> {
         let number = self.line_number + 1;
         let remaining = limit + 1 - self.line.len();
-        (&mut self.reader)
+        self.reader
+            .stream()
             .take(remaining as u64)
             .read_until(b'\n', &mut self.line)
             .await

@@ -2,6 +2,52 @@
 
 本地 F1 维修墙。Rust 后端将历史归档或 SignalR 实时流合并为比赛快照，浏览器通过 WebSocket 显示计分塔、出站预测、赛道图和双车遥测。
 
+## Windows x64 便携版
+
+**Windows x64 测试版 v0.1.0-beta.1**　[直接下载 PitWall.exe](https://github.com/search233/pit-wall/releases/download/v0.1.0-beta.1/PitWall.exe) · [版本说明](https://github.com/search233/pit-wall/releases/tag/v0.1.0-beta.1)
+
+本测试版未进行代码签名。Windows SmartScreen 可能显示警告，应用程序控制策略也可能阻止运行。如果设备阻止启动，可以使用下文的 WSL 源码运行方式。
+
+双击 **PitWall.exe** 会在默认浏览器打开维修墙，并载入一个暂停在起点的 3 秒演示回放。点击底部 **播放** 即可查看。网页和样本都随程序分发，一台 Windows x64 电脑和浏览器即可运行。保留程序的控制台窗口，按 **Ctrl+C** 结束服务并收尾录制。默认地址为 `http://127.0.0.1:3000/`；端口已被占用时，窗口会打印实际地址。
+
+双击启动时，自定义回放文件的相对路径从 EXE 所在目录计算，也可以在 **数据源 → 加载回放** 输入绝对路径。`serve`、`download` 等命令行操作仍从终端的工作目录解析路径。
+
+要从源码重新制作便携版，在有 Node.js、npm、Rust 和 C++ 构建工具的 Windows x64 电脑上，将仓库放在本地磁盘，在项目根目录打开 PowerShell 执行以下命令。
+
+```powershell
+cd frontend
+npm ci
+npm run build
+cd ..
+cargo build --locked --release -p pit-wall-backend --features portable
+Copy-Item .\target\release\pit-wall-backend.exe .\PitWall.exe
+```
+
+### 从 GitHub 发布单文件
+
+推送与前后端版本一致的测试版标签（例如 `v0.1.0-beta.1`）后，GitHub Actions 在 Windows 上检查并构建单文件程序，验证内置回放，再将 `PitWall.exe` 作为预发布附件上传。测试版的下载地址包含完整标签。
+
+签名正式版的发布流程如下。维护者先将打包改动合入默认分支，从该提交创建并推送与前后端版本一致的标签（例如 `v0.1.0`）。在该标签上运行 **Build Windows release executable** 工作流。以下命令在已登录 GitHub CLI 的终端执行：
+
+```powershell
+gh workflow run windows-release.yml --repo search233/pit-wall --ref v0.1.0
+```
+
+工作流在 Windows x64 上运行测试，在空目录中单独启动程序并播放内置演示。成功后，在对应的 Actions 运行页下载 `PitWall-windows-x64-unsigned`，解压得到待签名的 `PitWall.exe`。用发布者选定的 Authenticode 服务对这一份 EXE 签名并加时间戳。符合条件的开源项目可申请 [SignPath Foundation 免费签名](https://signpath.org/terms)。
+
+在 Windows 上打开签名后的文件所在目录，核对签名者及时间戳，再上传这一份 EXE：
+
+```powershell
+$signature = Get-AuthenticodeSignature -LiteralPath .\PitWall.exe
+if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or !$signature.TimeStamperCertificate) {
+    throw 'A valid timestamped Authenticode signature is required.'
+}
+$signature.SignerCertificate.Subject
+gh release create v0.1.0 .\PitWall.exe --repo search233/pit-wall --verify-tag --draft --generate-notes
+```
+
+在 [GitHub Releases](https://github.com/search233/pit-wall/releases) 核对草稿里的版本和附件，发布为最新正式版。用户可以直接下载 `PitWall.exe`。首个正式版发布后，固定下载地址为 `https://github.com/search233/pit-wall/releases/latest/download/PitWall.exe`。
+
 ## 一键启动与离线回放
 
 在 Linux 或 WSL 中准备 Bash 4.3+、curl、Rust 稳定工具链（含 Cargo）、Node.js 22.12+ 的 22.x 或 Node.js 24 LTS，以及 npm。在项目根目录运行：
@@ -63,3 +109,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 (cd frontend && npm run typecheck && npm run test && npm run build)
 ```
+
+## 许可证
+
+项目代码采用 [MIT 许可证](LICENSE)。运行 `PitWall.exe --license` 可查看许可全文。

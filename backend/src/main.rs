@@ -14,6 +14,7 @@ const USAGE: &str = "pit-wall-backend serve [IP:PORT] [--live [--record <new-fil
 pit-wall-backend download <session-url> <output.jsonl.zst>
 pit-wall-backend replay <input.jsonl.zst> [--state]
 pit-wall-backend pit-ghost <input.jsonl.zst> <timestamp-ms> <driver-number> [pit-loss-seconds]
+pit-wall-backend --license
 During replay, enter play, pause, speed <1|5|10|20>, or seek <milliseconds> on stdin.";
 
 fn apply_command(control: &ReplayControl, line: &str) -> Result<()> {
@@ -126,7 +127,25 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-async fn serve(args: &[String]) -> Result<()> {
+#[cfg(windows)]
+async fn open_dashboard(url: String) {
+    let Some(system_root) = std::env::var_os("SystemRoot") else {
+        tracing::warn!("Open the printed dashboard URL in your browser");
+        return;
+    };
+    let launcher = PathBuf::from(system_root)
+        .join("System32")
+        .join("rundll32.exe");
+    let result = tokio::process::Command::new(launcher)
+        .args(["url.dll,FileProtocolHandler", &url])
+        .status()
+        .await;
+    if !result.is_ok_and(|status| status.success()) {
+        tracing::warn!("Open {url} in your browser");
+    }
+}
+
+async fn serve(args: &[String], desktop: bool) -> Result<()> {
     let (bind, options) = match args.split_first() {
         Some((address, tail)) if !address.starts_with('-') => (address.as_str(), tail),
         _ => ("127.0.0.1:3000", args),
@@ -140,14 +159,34 @@ async fn serve(args: &[String]) -> Result<()> {
         _ => bail!("{USAGE}"),
     };
     let address: SocketAddr = bind.parse().context("expected a listen IP and port")?;
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .with_context(|| format!("binding pit wall server to {address}"))?;
+    let listener = match tokio::net::TcpListener::bind(address).await {
+        Err(error) if desktop && error.kind() == io::ErrorKind::AddrInUse => {
+            tokio::net::TcpListener::bind((address.ip(), 0)).await
+        }
+        result => result,
+    }
+    .with_context(|| format!("binding pit wall server to {address}"))?;
     let (app, playback) = pit_wall_backend::server::service();
     if let Some(path) = live_output {
         playback.start_live(path).await?;
     }
-    tracing::info!(address = %listener.local_addr()?, "pit wall server listening");
+    let bound = listener.local_addr()?;
+    if desktop {
+        let executable = std::env::current_exe()?;
+        let directory = executable
+            .parent()
+            .context("locating the portable application folder")?;
+        std::env::set_current_dir(directory)?;
+        playback.load("fixtures/session.jsonl.zst".into()).await?;
+        playback.seek(0).await?;
+        let url = format!("http://{bound}/");
+        println!("F1 Pit Wall\n{url}\nPress Ctrl+C in this window to stop.");
+        #[cfg(windows)]
+        if io::IsTerminal::is_terminal(&io::stdout()) {
+            tokio::spawn(open_dashboard(url));
+        }
+    }
+    tracing::info!(address = %bound, "pit wall server listening");
     let result = tokio::select! {
         served = axum::serve(listener, app).into_future() => served,
         signal = shutdown_signal() => signal,
@@ -165,9 +204,13 @@ async fn main() -> Result<()> {
         .try_init()?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "portable")]
+        [] => serve(&[], true).await?,
+        #[cfg(not(feature = "portable"))]
         [] => tracing::info!("F1 Pit Wall initialized\n{USAGE}"),
+        [flag] if flag == "--license" => print!("{}", include_str!("../../LICENSE")),
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
-        [cmd, options @ ..] if cmd == "serve" => serve(options).await?,
+        [cmd, options @ ..] if cmd == "serve" => serve(options, false).await?,
         [cmd, url, path] if cmd == "download" => {
             let token = std::env::var("F1_TV_JWT").ok();
             let frames = download_session(url, path, token.as_deref()).await?;

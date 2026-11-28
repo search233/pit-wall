@@ -221,3 +221,54 @@ async fn live_http_controls_remain_responsive_during_an_unanswered_negotiate() -
     assert_eq!(replay["phase"], "ended");
     Ok(())
 }
+
+#[cfg(feature = "portable")]
+#[tokio::test]
+async fn portable_server_serves_bundled_assets_and_the_sample_replay() -> Result<()> {
+    let service = Service::start().await?;
+    let base = format!("http://{}", service.address);
+    let page = service
+        .http
+        .get(format!("{base}/"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+    let html = page.text().await?;
+    for (extension, mime) in [(".js", "text/javascript"), (".css", "text/css")] {
+        let url = html
+            .split('"')
+            .find(|value| value.starts_with("/assets/") && value.ends_with(extension))
+            .context("missing frontend asset in index.html")?;
+        let response = service
+            .http
+            .get(format!("{base}{url}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert!(
+            response.headers()["content-type"]
+                .to_str()?
+                .starts_with(mime)
+        );
+        assert!(!response.bytes().await?.is_empty());
+    }
+    assert_eq!(
+        service
+            .http
+            .get(format!("{base}/api/unknown"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Cargo runs this integration test from backend/, away from the repository fixture.
+    let sample = json!({"path":"fixtures/session.jsonl.zst"});
+    let loaded = service.command("load", sample).await?;
+    assert_eq!(loaded["duration_ms"], 3000);
+    service
+        .command("seek", json!({"target_timestamp_ms":2000}))
+        .await?;
+    assert_eq!(service.latest().await?.sequence, 10);
+    Ok(())
+}
