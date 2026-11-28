@@ -141,6 +141,9 @@ pub struct Weather {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Coordinates {
+    // Session time of this car's latest position sample.
+    #[ts(type = "number | null")]
+    pub session_time_ms: Option<u64>,
     pub utc: Option<DateTime<Utc>>,
     pub x: Option<f64>,
     pub y: Option<f64>,

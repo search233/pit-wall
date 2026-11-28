@@ -132,6 +132,7 @@ fn tyre(value: &Value) -> Option<TyreStint> {
 fn coordinates(value: &Value) -> Option<Coordinates> {
     value.as_object()?;
     Some(Coordinates {
+        session_time_ms: value["SessionTimeMs"].as_u64(),
         utc: value["Utc"].as_str().and_then(parse_utc),
         x: number(&value["X"]),
         y: number(&value["Y"]),

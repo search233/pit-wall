@@ -310,6 +310,13 @@ fn coordinates_keep_each_cars_latest_timestamp_and_partial_axes() -> Result<()> 
     let mut m = RaceStateMachine::default();
     m.apply(sampled("Position.z",10,json!({"Position":{"2":{"Timestamp":"2025-01-01T00:00:02Z","Entries":{"4":{"X":-20}}},
         "0":{"Timestamp":"2025-01-01T00:00:01Z","Entries":{"4":{"X":0,"Y":-3,"Z":1,"Status":"OnTrack"},"44":{"X":40}}}}}))?)?;
+    // A late repeat of the same measurement can complete its fields without
+    // renewing the position's session timestamp.
+    m.apply(sampled(
+        "Position.z",
+        5_010,
+        json!({"Position":[{"Timestamp":"2025-01-01T00:00:02Z","Entries":{"4":{"Z":2}}}]}),
+    )?)?;
     let s = m.race_state();
     let p = s.drivers[0]
         .coordinates
@@ -317,9 +324,10 @@ fn coordinates_keep_each_cars_latest_timestamp_and_partial_axes() -> Result<()> 
         .context("missing coordinates")?;
     assert_eq!(
         (p.x, p.y, p.z, p.status.as_deref()),
-        (Some(-20.0), Some(-3.0), Some(1.0), Some("OnTrack"))
+        (Some(-20.0), Some(-3.0), Some(2.0), Some("OnTrack"))
     );
     assert_eq!(p.utc.map(|t| t.timestamp()), Some(1735689602));
+    assert_eq!(p.session_time_ms, Some(10));
     assert_eq!(
         s.drivers[1].coordinates.as_ref().and_then(|p| p.x),
         Some(40.0)

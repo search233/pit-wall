@@ -14,12 +14,26 @@ interface TrailPoint extends Sample {
 }
 type Positions = Map<string, Sample>
 
+// Position and timing channels update independently. Measure age on the session
+// clock so live delay, replay speed, pause and seek all use the same cutoff.
+const maxPositionAgeMs = 1_500
+
+function positions(frame: PitWallFrame | null): Positions {
+  const cars: Positions = new Map()
+  if (!frame) return cars
+  for (const driver of frame.state.drivers) {
+    const time = driver.coordinates?.session_time_ms
+    if (time == null || time > frame.timestamp_ms || frame.timestamp_ms - time > maxPositionAgeMs)
+      continue
+    const point = position(driver)
+    if (point) cars.set(driver.number, { ...point, time })
+  }
+  return cars
+}
+
 export class TrackHistory {
   readonly trail = new TimeRing<TrailPoint>(4096, 360_000)
-  private readonly history = new TimeRing<{ time: number; cars: Positions }>(
-    512,
-    65_000,
-  )
+  private readonly history = new Map<string, TimeRing<Sample>>()
   private reference = ''
   private lap: number | null = null
   private lastReference: Sample | undefined
@@ -28,21 +42,19 @@ export class TrackHistory {
   cars: Positions = new Map()
 
   update(frame: PitWallFrame, previousFrame: PitWallFrame | null) {
-    this.previous = new Map()
-    for (const driver of previousFrame?.state.drivers ?? []) {
-      const p = position(driver)
-      if (p)
-        this.previous.set(driver.number, {
-          ...p,
-          time: previousFrame!.timestamp_ms,
-        })
+    this.previous = positions(previousFrame)
+    this.cars = positions(frame)
+    for (const number of this.history.keys()) {
+      if (!this.cars.has(number)) this.history.delete(number)
     }
-    this.cars = new Map()
-    for (const driver of frame.state.drivers) {
-      const p = position(driver)
-      if (p) this.cars.set(driver.number, { ...p, time: frame.timestamp_ms })
+    for (const [number, sample] of this.cars) {
+      let series = this.history.get(number)
+      if (!series) {
+        series = new TimeRing<Sample>(512, 65_000)
+        this.history.set(number, series)
+      }
+      series.push(sample)
     }
-    this.history.push({ time: frame.timestamp_ms, cars: this.cars })
 
     const onTrack = frame.state.drivers.filter(
       (d) =>
@@ -84,7 +96,7 @@ export class TrackHistory {
         const points = this.trail
         const a = points.at(points.length - 2),
           b = points.at(points.length - 1)
-        if (a && b?.connected && current.time - b.time < 1000)
+        if (a && b?.connected && frame.timestamp_ms - b.time < 1000)
           this.finish = [a, b]
       }
     }
@@ -102,11 +114,13 @@ export class TrackHistory {
   }
 
   ghost(number: string, target: number) {
-    const i = this.history.floor(target)
-    const a = this.history.at(i)?.cars.get(number)
+    const series = this.history.get(number)
+    if (!series) return null
+    const i = series.floor(target)
+    const a = series.at(i)
     if (!a) return null
     if (a.time === target) return a
-    const b = this.history.at(i + 1)?.cars.get(number)
+    const b = series.at(i + 1)
     if (!b || !plausibleMotion(a, b)) return null
     // Sparse accelerated replay: use the closest observed position instead of
     // drawing an imaginary path across a chicane.
