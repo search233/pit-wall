@@ -1,0 +1,183 @@
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use pit_wall_backend::ingest::archive::download_archive;
+use pit_wall_backend::ingest::replay::{PlaybackSpeed, Recording, Replay, ReplayControl};
+use pit_wall_backend::ingest::{FrameSource, HttpClient};
+use pit_wall_backend::state::RaceStateMachine;
+use pit_wall_backend::strategy::pit_ghost::predict_pit_exit;
+use tracing_subscriber::util::SubscriberInitExt;
+
+const USAGE: &str = "pit-wall-backend serve [IP:PORT] [--live [--record <new-file.jsonl.zst>]] (default 127.0.0.1:3000)
+pit-wall-backend download <session-url> <output.jsonl.zst>
+pit-wall-backend replay <input.jsonl.zst> [--state]
+pit-wall-backend pit-ghost <input.jsonl.zst> <timestamp-ms> <driver-number> [pit-loss-seconds]
+During replay, enter play, pause, speed <1|5|10|20>, or seek <milliseconds> on stdin.";
+
+fn apply_command(control: &ReplayControl, line: &str) -> Result<()> {
+    let words: Vec<_> = line.split_whitespace().collect();
+    match words.as_slice() {
+        [] => {}
+        ["play"] => control.play(),
+        ["pause"] => control.pause(),
+        ["seek", ms] => control.seek(ms.parse().context("seek requires unsigned milliseconds")?),
+        ["speed", rate] => {
+            let rate = rate
+                .strip_suffix('x')
+                .unwrap_or(rate)
+                .parse::<f64>()
+                .context("invalid speed")?;
+            let speed = PlaybackSpeed::from_multiplier(rate)
+                .context("supported speeds are 1x, 5x, 10x and 20x")?;
+            control.set_speed(speed);
+        }
+        _ => bail!("expected play, pause, speed <rate>, or seek <milliseconds>"),
+    }
+    Ok(())
+}
+
+async fn replay_file(path: &str, emit_state: bool) -> Result<()> {
+    let mut replay = Replay::open(path).await?;
+    let control = replay.control();
+    control.play();
+    // A terminal read may block indefinitely. Keep it off Tokio's blocking pool
+    // so EOF on the recording can terminate the process without another keypress.
+    std::thread::Builder::new()
+        .name("replay-controls".into())
+        .spawn(move || {
+            for line in io::stdin().lock().lines() {
+                match line {
+                    Ok(line) => {
+                        if let Err(error) = apply_command(&control, &line) {
+                            tracing::warn!(%error, "invalid replay command");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "reading replay command");
+                        break;
+                    }
+                }
+            }
+        })?;
+
+    let mut output = io::stdout().lock();
+    let mut machine = RaceStateMachine::default();
+    while let Some(event) = replay.next_event().await? {
+        if emit_state {
+            serde_json::to_writer(&mut output, &machine.apply_event(event)?)?;
+        } else {
+            serde_json::to_writer(&mut output, &event)?;
+        }
+        writeln!(output)?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+async fn pit_ghost_at(
+    path: &str,
+    timestamp_ms: u64,
+    driver: &str,
+    loss: Option<f64>,
+) -> Result<()> {
+    let mut recording = Recording::open(path).await?;
+    let mut machine = RaceStateMachine::default();
+    while let Some(frame) = recording.read_frame().await? {
+        if frame.timestamp_ms > timestamp_ms {
+            break;
+        }
+        machine.apply(frame)?;
+    }
+    let prediction = predict_pit_exit(&machine.race_state(), driver, loss)?;
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, &prediction)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+async fn serve(args: &[String]) -> Result<()> {
+    let (bind, options) = match args.split_first() {
+        Some((address, tail)) if !address.starts_with('-') => (address.as_str(), tail),
+        _ => ("127.0.0.1:3000", args),
+    };
+    let live_output = match options {
+        [] => None,
+        [live] if live == "--live" => Some(None),
+        [live, record, path] if live == "--live" && record == "--record" => {
+            Some(Some(PathBuf::from(path)))
+        }
+        _ => bail!("{USAGE}"),
+    };
+    let address: SocketAddr = bind.parse().context("expected a listen IP and port")?;
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("binding pit wall server to {address}"))?;
+    let (app, playback) = pit_wall_backend::server::service();
+    if let Some(path) = live_output {
+        playback.start_live(path).await?;
+    }
+    tracing::info!(address = %listener.local_addr()?, "pit wall server listening");
+    let result = tokio::select! {
+        served = axum::serve(listener, app).into_future() => served,
+        signal = shutdown_signal() => signal,
+    };
+    // Keep the runtime alive while accepted frames and the Zstd footer are written.
+    playback.shutdown().await?;
+    result.context("running pit wall server")
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .finish()
+        .try_init()?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => tracing::info!("F1 Pit Wall initialized\n{USAGE}"),
+        [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
+        [cmd, options @ ..] if cmd == "serve" => serve(options).await?,
+        [cmd, url, path] if cmd == "download" => {
+            let client = HttpClient::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(60))
+                .build()?;
+            let frames = download_archive(&client, url, path).await?;
+            tracing::info!(frames, path, "saved timing archive");
+        }
+        [cmd, path] if cmd == "replay" => replay_file(path, false).await?,
+        [cmd, path, flag] if cmd == "replay" && flag == "--state" => {
+            replay_file(path, true).await?
+        }
+        [cmd, path, ms, driver, loss @ ..] if cmd == "pit-ghost" && loss.len() <= 1 => {
+            let timestamp = ms
+                .parse()
+                .context("expected unsigned session milliseconds")?;
+            let loss = loss
+                .first()
+                .map(|s| s.parse())
+                .transpose()
+                .context("invalid pit-loss seconds")?;
+            pit_ghost_at(path, timestamp, driver, loss).await?;
+        }
+        _ => bail!("{USAGE}"),
+    }
+    Ok(())
+}

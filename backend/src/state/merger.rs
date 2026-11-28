@@ -1,0 +1,211 @@
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::{Map, Value, json};
+
+use super::decoder::decode_payload;
+use super::domain::{PitWallFrame, RaceState};
+use crate::ingest::{RawFrame, SourceEvent};
+
+/// Objects are partial updates. A native array is a snapshot; a subsequent
+/// index-keyed object edits it sparsely, without allocating up to the largest key.
+pub fn deep_merge(current: &mut Value, patch: Value) {
+    let Value::Object(fields) = patch else {
+        *current = patch;
+        return;
+    };
+    if let Value::Array(items) = current
+        && fields
+            .keys()
+            .all(|key| key.parse::<u32>().is_ok() || key.starts_with('_'))
+    {
+        *current = Value::Object(
+            std::mem::take(items)
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| (index.to_string(), item))
+                .collect(),
+        );
+    }
+    if let Some(object) = current.as_object_mut() {
+        for (key, value) in fields {
+            deep_merge(object.entry(key).or_insert(Value::Null), value);
+        }
+    } else {
+        *current = Value::Object(fields);
+    }
+}
+
+pub(super) fn parse_utc(text: &str) -> Option<DateTime<Utc>> {
+    text.parse::<DateTime<Utc>>().ok().or_else(|| {
+        text.parse::<NaiveDateTime>()
+            .ok()
+            .map(|time| time.and_utc())
+    })
+}
+
+struct Sample {
+    utc: Option<DateTime<Utc>>,
+    drivers: Map<String, Value>,
+}
+
+// Validate a complete compressed batch before touching the authoritative tree.
+fn unpack_samples(mut payload: Value, batch_key: &str, drivers_key: &str) -> Result<Vec<Sample>> {
+    let batches = payload
+        .get_mut(batch_key)
+        .context("missing telemetry batch")?
+        .take();
+    let entries = match batches {
+        Value::Array(items) => items,
+        Value::Object(items) => {
+            let mut indexed = Vec::new();
+            for (key, value) in items {
+                if !key.starts_with('_') {
+                    indexed.push((key.parse::<u32>().context("invalid sample index")?, value));
+                }
+            }
+            indexed.sort_by_key(|(index, _)| *index);
+            indexed.into_iter().map(|(_, value)| value).collect()
+        }
+        _ => anyhow::bail!("expected an indexed telemetry batch"),
+    };
+    let mut samples = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        let utc = entry
+            .get("Utc")
+            .or_else(|| entry.get("Timestamp"))
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().and_then(parse_utc).context("invalid sample UTC"))
+            .transpose()?;
+        let drivers = entry
+            .get_mut(drivers_key)
+            .and_then(Value::as_object_mut)
+            .context("expected a per-driver sample object")?;
+        let mut drivers = std::mem::take(drivers);
+        drivers.retain(|key, _| key.parse::<u32>().is_ok());
+        ensure!(
+            drivers.values().all(Value::is_object),
+            "invalid driver sample"
+        );
+        samples.push(Sample { utc, drivers });
+    }
+    if samples.iter().all(|sample| sample.utc.is_some()) {
+        samples.sort_by_key(|sample| sample.utc);
+    }
+    Ok(samples)
+}
+
+fn merge_samples(tree: &mut Value, samples: Vec<Sample>, timestamp_ms: u64) {
+    for sample in samples {
+        for (number, mut update) in sample.drivers {
+            let driver = &mut tree[&number];
+            let older = match (sample.utc, driver["Utc"].as_str().and_then(parse_utc)) {
+                (Some(new), Some(old)) => new < old,
+                _ => driver["SessionTimeMs"]
+                    .as_u64()
+                    .is_some_and(|old| timestamp_ms < old),
+            };
+            if !older {
+                update["Utc"] = json!(sample.utc);
+                update["SessionTimeMs"] = json!(timestamp_ms);
+                deep_merge(driver, update);
+            }
+        }
+    }
+}
+
+pub struct RaceStateMachine {
+    tree: Value,
+    sequence: u32,
+    timestamp_ms: u64,
+}
+
+impl Default for RaceStateMachine {
+    fn default() -> Self {
+        Self {
+            tree: json!({}),
+            sequence: 0,
+            timestamp_ms: 0,
+        }
+    }
+}
+
+impl RaceStateMachine {
+    /// Topics retain their feed fields. The two sampled streams retain a merged
+    /// latest entry per car under Cars / Entries, independent of batch boundaries.
+    pub fn tree(&self) -> &Value {
+        &self.tree
+    }
+
+    pub fn apply(&mut self, frame: RawFrame) -> Result<()> {
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .context("frame sequence overflow")?;
+        let payload = decode_payload(&frame.topic, frame.payload)?;
+        let keys = match frame.topic.as_str() {
+            "CarData.z" => Some(("Entries", "Cars")),
+            "Position.z" => Some(("Position", "Entries")),
+            _ => None,
+        };
+        if let Some((batch, drivers)) = keys {
+            let samples = unpack_samples(payload, batch, drivers)
+                .with_context(|| format!("invalid {} batch", frame.topic))?;
+            merge_samples(
+                &mut self.tree[&frame.topic][drivers],
+                samples,
+                frame.timestamp_ms,
+            );
+        } else {
+            deep_merge(&mut self.tree[&frame.topic], payload);
+        }
+        self.sequence = sequence;
+        self.timestamp_ms = self.timestamp_ms.max(frame.timestamp_ms);
+        Ok(())
+    }
+
+    pub fn race_state(&self) -> RaceState {
+        RaceState::from_tree(&self.tree)
+    }
+
+    pub fn snapshot(&self) -> PitWallFrame {
+        let state = self.race_state();
+        let pit_predictions = state
+            .drivers
+            .iter()
+            .filter_map(|driver| {
+                let prediction =
+                    crate::strategy::pit_ghost::predict_pit_exit(&state, &driver.number, None)
+                        .ok()?;
+                Some((driver.number.clone(), prediction))
+            })
+            .collect();
+        PitWallFrame {
+            sequence: self.sequence,
+            timestamp: Utc::now(),
+            timestamp_ms: self.timestamp_ms,
+            state,
+            pit_predictions,
+        }
+    }
+
+    pub fn apply_event(&mut self, event: SourceEvent) -> Result<SourceEvent<PitWallFrame>> {
+        match event {
+            SourceEvent::Reset {
+                target_timestamp_ms,
+            } => {
+                *self = Self::default();
+                Ok(SourceEvent::Reset {
+                    target_timestamp_ms,
+                })
+            }
+            SourceEvent::CatchUp(frame) => {
+                self.apply(frame)?;
+                Ok(SourceEvent::CatchUp(self.snapshot()))
+            }
+            SourceEvent::Frame(frame) => {
+                self.apply(frame)?;
+                Ok(SourceEvent::Frame(self.snapshot()))
+            }
+        }
+    }
+}

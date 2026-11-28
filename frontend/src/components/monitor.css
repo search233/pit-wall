@@ -1,0 +1,95 @@
+.analysis-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 14px;
+  margin-top: 14px;
+}
+.circuit {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.pit-loss {
+  display: grid;
+  grid-template-columns: auto auto;
+  align-items: center;
+  gap: 8px;
+}
+.pit-loss input {
+  width: 6.4em;
+  font-variant-numeric: tabular-nums;
+}
+.track-canvas {
+  width: 100%;
+  height: 285px;
+  flex: 1 1 auto;
+  min-height: 235px;
+  background-color: #14181c;
+  background-image:
+    linear-gradient(#ffffff06 1px, transparent 1px),
+    linear-gradient(90deg, #ffffff06 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.map-key,
+.wave-controls {
+  font-size: 11px;
+  color: #b3bac2;
+  padding: 9px 14px;
+}
+.map-key {
+  border-top: 1px solid #34363a;
+}
+.waves {
+  min-width: 0;
+  container-type: inline-size;
+}
+.wave-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.wave-controls span {
+  margin-left: auto;
+}
+.wave-controls .driver-a {
+  color: #cafa50;
+  font-weight: 700;
+}
+.wave-controls .driver-b {
+  color: #76c7ff;
+  font-weight: 700;
+}
+.wave-controls select {
+  color: #e5e8ec;
+  margin-left: 4px;
+}
+.wave-empty {
+  padding: 44px 16px;
+  color: #b3bac2;
+  text-align: center;
+}
+.plot-grid:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.plot-grid figure {
+  min-width: 0;
+  margin: 0;
+  border-top: 1px solid #34363a;
+}
+.plot-grid figcaption {
+  font-size: 11px;
+  padding: 7px 12px 0;
+  color: #c3cbd4;
+}
+@container (max-width: 530px) {
+  .plot-grid:not([hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 870px) {
+  .analysis-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
