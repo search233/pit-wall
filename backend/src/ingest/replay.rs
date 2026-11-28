@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use async_compression::tokio::bufread::ZstdDecoder;
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
@@ -128,9 +128,15 @@ impl ReplayControl {
     }
 }
 
+/// Maximum uncompressed JSONL record, excluding its newline. This accommodates a
+/// full Base64-encoded 32 MiB telemetry batch plus its recording envelope.
+pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
 /// Unpaced streaming reader for offline race-state and strategy queries.
 pub struct Recording {
-    lines: Lines<BufReader<ZstdDecoder<BufReader<File>>>>,
+    reader: BufReader<ZstdDecoder<BufReader<File>>>,
+    // next_event can cancel a read when a control command wins the select.
+    line: Vec<u8>,
     line_number: usize,
     previous_ms: Option<u64>,
 }
@@ -148,7 +154,8 @@ impl Recording {
         let mut decoder = ZstdDecoder::new(BufReader::new(file));
         decoder.multiple_members(true);
         Self {
-            lines: BufReader::new(decoder).lines(),
+            reader: BufReader::new(decoder),
+            line: Vec::new(),
             line_number: 0,
             previous_ms: None,
         }
@@ -157,7 +164,7 @@ impl Recording {
     async fn rewind(&mut self) -> Result<()> {
         // Start a fresh decoder on the same open recording, even if a download
         // has since atomically replaced the path on disk.
-        let compressed = self.lines.get_mut().get_mut().get_mut();
+        let compressed = self.reader.get_mut().get_mut();
         compressed.rewind().await?;
         let file = compressed.get_ref().try_clone().await?;
         *self = Self::new(file);
@@ -165,22 +172,33 @@ impl Recording {
     }
 
     pub async fn read_frame(&mut self) -> Result<Option<RawFrame>> {
+        self.read_frame_with_limit(MAX_RECORD_BYTES).await
+    }
+
+    async fn read_frame_with_limit(&mut self, limit: usize) -> Result<Option<RawFrame>> {
         let number = self.line_number + 1;
-        let Some(line) = self
-            .lines
-            .next_line()
+        let remaining = limit + 1 - self.line.len();
+        (&mut self.reader)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut self.line)
             .await
-            .with_context(|| format!("reading Zstd recording at line {number}"))?
-        else {
+            .with_context(|| format!("reading Zstd recording at line {number}"))?;
+        if self.line.is_empty() {
             return Ok(None);
-        };
-        let frame: RawFrame = serde_json::from_str(&line)
+        }
+        let row = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
+        ensure!(
+            row.len() <= limit,
+            "recording line {number} exceeds {limit} bytes"
+        );
+        let frame: RawFrame = serde_json::from_slice(row)
             .with_context(|| format!("invalid recording frame at line {number}"))?;
         ensure!(
             self.previous_ms
                 .is_none_or(|last| frame.timestamp_ms >= last),
             "recording timestamp moved backwards at line {number}"
         );
+        self.line.clear();
         self.previous_ms = Some(frame.timestamp_ms);
         self.line_number = number;
         Ok(Some(frame))
@@ -320,5 +338,35 @@ impl FrameSource for Replay {
                 () = sleep_until(deadline) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn compressed_record_limit_accepts_exact_fit_and_rejects_unterminated_rows() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("recording.zst");
+        let row =
+            serde_json::to_vec(&json!({"timestamp_ms": 0, "topic": "LapCount", "payload": {}}))?;
+        let limit = row.len();
+        let mut contents = row.clone();
+        contents.push(b'\n');
+        contents.extend_from_slice(&row);
+        contents.extend_from_slice(b"  ");
+        std::fs::write(&path, zstd::encode_all(contents.as_slice(), 1)?)?;
+        let mut recording = Recording::open(&path).await?;
+        assert!(recording.read_frame_with_limit(limit).await?.is_some());
+        let error = recording
+            .read_frame_with_limit(limit)
+            .await
+            .expect_err("oversize line");
+        assert!(error.to_string().contains("recording line 2 exceeds"));
+        assert_eq!(recording.line.len(), limit + 1);
+        Ok(())
     }
 }

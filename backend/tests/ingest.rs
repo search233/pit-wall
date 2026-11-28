@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +13,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_ENCODING},
     routing::get,
 };
-use pit_wall_backend::ingest::archive::{TOPICS, download_archive};
+use pit_wall_backend::ingest::archive::{TOPICS, download_archive, download_session};
 use pit_wall_backend::ingest::replay::{PlaybackSpeed, Replay};
 use pit_wall_backend::ingest::{
     FrameSource, HttpClient, RawFrame, SourceEvent, decode_compressed_payload,
@@ -58,14 +59,21 @@ async fn fixture_server(replacement: Option<(&str, StatusCode, &'static [u8])>) 
     }
     let router = Router::new().route(
         "/static/2024/Synthetic/Race/{name}",
-        get(move |extract::Path(name): extract::Path<String>| {
-            let response = files.get(&name).cloned().unwrap_or((
-                StatusCode::NOT_FOUND,
-                HeaderMap::new(),
-                Bytes::new(),
-            ));
-            async move { response }
-        }),
+        get(
+            move |extract::Path(name): extract::Path<String>, request: HeaderMap| {
+                let response = files.get(&name).cloned().unwrap_or((
+                    StatusCode::NOT_FOUND,
+                    HeaderMap::new(),
+                    Bytes::new(),
+                ));
+                async move {
+                    if request.contains_key(axum::http::header::AUTHORIZATION) {
+                        return (StatusCode::FORBIDDEN, HeaderMap::new(), Bytes::new());
+                    }
+                    response
+                }
+            },
+        ),
     );
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
@@ -112,8 +120,11 @@ async fn downloads_ten_topics_sorts_ties_and_replays_the_reference_timeline() ->
     let url = fixture_server(None).await?;
     let temp = tempfile::tempdir()?;
     let output = temp.path().join("session.jsonl.zst");
-    let client = HttpClient::builder().no_proxy().build()?;
-    assert_eq!(download_archive(&client, &url, &output).await?, 12);
+    // A custom archive remains anonymous even when the CLI has an F1 token.
+    assert_eq!(
+        download_session(&url, &output, Some("test-token")).await?,
+        12
+    );
 
     let expected = reference()?;
     let mut replay = Replay::open(&output).await?;
@@ -284,6 +295,58 @@ async fn seeks_interrupt_pending_deadlines_and_supersede_unfinished_restores() -
     control.seek(0);
     check_restore(&mut replay, 0, &frames).await?;
     assert_eq!(next_live(&mut replay).await?, frames[0]);
+    Ok(())
+}
+
+#[test]
+fn cli_state_and_pit_prediction_reach_frames_after_bad_telemetry() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("bad-telemetry.zst");
+    let rows = [
+        serde_json::json!({"timestamp_ms":0, "topic":"LapCount", "payload":{"CurrentLap":1}}),
+        serde_json::json!({"timestamp_ms":1, "topic":"Position.z", "payload":"invalid"}),
+        serde_json::json!({"timestamp_ms":2, "topic":"TimingData", "payload":{"Lines":{"44":{"Position":1}}}}),
+    ];
+    let jsonl = rows
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, zstd::encode_all(jsonl.as_bytes(), 1)?)?;
+    let binary = env!("CARGO_BIN_EXE_pit-wall-backend");
+    let replay = Command::new(binary)
+        .arg("replay")
+        .arg(&path)
+        .arg("--state")
+        .output()?;
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let events: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&replay.stdout)
+        .into_iter()
+        .collect::<serde_json::Result<_>>()?;
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1]
+            .pointer("/data/state/drivers/0/number")
+            .and_then(|v| v.as_str()),
+        Some("44")
+    );
+
+    let ghost = Command::new(binary)
+        .arg("pit-ghost")
+        .arg(&path)
+        .args(["2", "44", "0"])
+        .output()?;
+    assert!(
+        ghost.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ghost.stderr)
+    );
+    let prediction: serde_json::Value = serde_json::from_slice(&ghost.stdout)?;
+    assert_eq!(prediction["projected_position"], 1);
     Ok(())
 }
 

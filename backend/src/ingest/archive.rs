@@ -1,16 +1,20 @@
 //! Download the official timing streams and merge them into a single recording.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::{Client, Url};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Client, StatusCode, Url, redirect};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 use super::RawFrame;
+use super::recorder::encode_record;
+use super::replay::MAX_RECORD_BYTES;
 
 /// Also defines the tie-break order for frames with the same timestamp.
 pub const TOPICS: [&str; 10] = [
@@ -25,6 +29,56 @@ pub const TOPICS: [&str; 10] = [
     "Position.z",
     "CarData.z",
 ];
+
+fn official_archive(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("livetiming.formula1.com")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/static/")
+}
+
+fn archive_authorization(url: &Url, token: Option<&str>) -> Result<Option<HeaderValue>> {
+    let Some(token) = token
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && official_archive(url))
+    else {
+        return Ok(None);
+    };
+    let mut header =
+        HeaderValue::from_str(&format!("Bearer {token}")).context("invalid F1_TV_JWT header")?;
+    header.set_sensitive(true);
+    Ok(Some(header))
+}
+
+/// Download an official session using a subscription token, or a public mirror anonymously.
+pub async fn download_session(
+    base_url: &str,
+    output: impl AsRef<Path>,
+    token: Option<&str>,
+) -> Result<usize> {
+    let base = Url::parse(base_url).context("invalid session URL")?;
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60));
+    if let Some(auth) = archive_authorization(&base, token)? {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, auth);
+        builder = builder
+            .default_headers(headers)
+            .redirect(redirect::Policy::custom(|attempt| {
+                if !official_archive(attempt.url()) {
+                    attempt.error("authenticated archive redirect leaves the official archive")
+                } else if attempt.previous().len() >= 10 {
+                    attempt.error("too many archive redirects")
+                } else {
+                    attempt.follow()
+                }
+            }));
+    }
+    download_archive(&builder.build()?, base_url, output).await
+}
 
 /// Publish the completed recording atomically. A failed download or malformed row
 /// leaves any existing recording at the destination intact.
@@ -73,7 +127,19 @@ pub async fn download_archive(
 }
 
 async fn download_file(client: &Client, url: Url, path: &Path) -> Result<()> {
-    let mut response = client.get(url).send().await?.error_for_status()?;
+    let response = client.get(url).send().await?;
+    if official_archive(response.url())
+        && matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        anyhow::bail!(
+            "official archive returned {}: set F1_TV_JWT to a valid subscription token",
+            response.status()
+        );
+    }
+    let mut response = response.error_for_status()?;
     let mut file = tokio::io::BufWriter::new(tokio::fs::File::create(path).await?);
     while let Some(chunk) = response.chunk().await? {
         file.write_all(&chunk).await?;
@@ -131,6 +197,14 @@ struct TopicReader {
     offset: u64,
 }
 
+fn read_stream_row(reader: &mut impl BufRead, text: &mut String, limit: usize) -> Result<usize> {
+    text.clear();
+    let bytes = reader.take(limit as u64 + 1).read_line(text)?;
+    let content = text.strip_suffix('\n').unwrap_or(text);
+    ensure!(content.len() <= limit, "archive row exceeds {limit} bytes");
+    Ok(bytes)
+}
+
 // Only line offsets are sorted in RAM. Payloads stay in the staging files,
 // including when an individual topic has out-of-order rows.
 fn merge_streams(directory: &Path, output: &Path) -> Result<usize> {
@@ -141,9 +215,7 @@ fn merge_streams(directory: &Path, output: &Path) -> Result<usize> {
         let mut file = BufReader::new(File::open(directory.join(format!("{name}.jsonStream")))?);
         let mut offset = 0;
         for line in 1.. {
-            text.clear();
-            let bytes = file
-                .read_line(&mut text)
+            let bytes = read_stream_row(&mut file, &mut text, MAX_RECORD_BYTES)
                 .with_context(|| format!("{name}.jsonStream:{line}"))?;
             if bytes == 0 {
                 break;
@@ -168,13 +240,14 @@ fn merge_streams(directory: &Path, output: &Path) -> Result<usize> {
     rows.sort_unstable_by_key(|row| (row.time, row.topic, row.line));
 
     let mut encoder = zstd::Encoder::new(BufWriter::new(File::create(output)?), 3)?;
+    let mut encoded = Vec::new();
     for row in &rows {
         let input = &mut inputs[row.topic];
         if input.offset != row.offset {
             input.file.seek(SeekFrom::Start(row.offset))?;
         }
-        text.clear();
-        input.offset = row.offset + input.file.read_line(&mut text)? as u64;
+        input.offset =
+            row.offset + read_stream_row(&mut input.file, &mut text, MAX_RECORD_BYTES)? as u64;
         let topic = TOPICS[row.topic];
         let json = stream_line(&text)
             .get(12..)
@@ -187,8 +260,9 @@ fn merge_streams(directory: &Path, output: &Path) -> Result<usize> {
             topic: topic.to_owned(),
             payload,
         };
-        serde_json::to_writer(&mut encoder, &frame)?;
-        encoder.write_all(b"\n")?;
+        encode_record(&frame, &mut encoded)
+            .with_context(|| format!("{topic}.jsonStream:{}", row.line))?;
+        encoder.write_all(&encoded)?;
     }
     encoder.finish()?.flush()?;
     Ok(rows.len())
@@ -197,6 +271,26 @@ fn merge_streams(directory: &Path, output: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_token_is_scoped_to_the_official_https_archive() -> Result<()> {
+        let official = Url::parse("https://livetiming.formula1.com/static/2024/Race")?;
+        let header = archive_authorization(&official, Some("sample-token"))?
+            .context("missing authorization")?;
+        assert_eq!(header, "Bearer sample-token");
+        assert!(header.is_sensitive());
+        assert!(archive_authorization(&official, Some("  "))?.is_none());
+        for url in [
+            "http://livetiming.formula1.com/static/2024/Race",
+            "https://livetiming.formula1.com:444/static/2024/Race",
+            "https://livetiming.formula1.com.example.org/static/2024/Race",
+            "https://example.org/static/2024/Race",
+            "https://livetiming.formula1.com/assets",
+        ] {
+            assert!(archive_authorization(&Url::parse(url)?, Some("sample-token"))?.is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn preserves_string_payloads_and_accepts_bare_base64_on_compressed_topics() -> Result<()> {
@@ -210,6 +304,16 @@ mod tests {
         );
         assert!(parse_payload("TimingData", "AQIDBA==").is_err());
         assert!(parse_payload("Position.z", "!invalid").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_row_limit_applies_before_an_unterminated_row_is_buffered() -> Result<()> {
+        let mut input: &[u8] = b"1234\n123456789";
+        let mut text = String::new();
+        assert_eq!(read_stream_row(&mut input, &mut text, 4)?, 5);
+        assert!(read_stream_row(&mut input, &mut text, 4).is_err());
+        assert_eq!(input, b"6789");
         Ok(())
     }
 

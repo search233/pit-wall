@@ -1,12 +1,11 @@
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use pit_wall_backend::ingest::archive::download_archive;
+use pit_wall_backend::ingest::archive::download_session;
 use pit_wall_backend::ingest::replay::{PlaybackSpeed, Recording, Replay, ReplayControl};
-use pit_wall_backend::ingest::{FrameSource, HttpClient};
+use pit_wall_backend::ingest::{FrameSource, SourceEvent};
 use pit_wall_backend::state::RaceStateMachine;
 use pit_wall_backend::strategy::pit_ghost::predict_pit_exit;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -67,7 +66,22 @@ async fn replay_file(path: &str, emit_state: bool) -> Result<()> {
     let mut machine = RaceStateMachine::default();
     while let Some(event) = replay.next_event().await? {
         if emit_state {
-            serde_json::to_writer(&mut output, &machine.apply_event(event)?)?;
+            let projected = match event {
+                SourceEvent::Frame(frame) => {
+                    if !machine.apply_recorded(frame)? {
+                        continue;
+                    }
+                    SourceEvent::Frame(machine.snapshot())
+                }
+                SourceEvent::CatchUp(frame) => {
+                    if !machine.apply_recorded(frame)? {
+                        continue;
+                    }
+                    SourceEvent::CatchUp(machine.snapshot())
+                }
+                reset @ SourceEvent::Reset { .. } => machine.apply_event(reset)?,
+            };
+            serde_json::to_writer(&mut output, &projected)?;
         } else {
             serde_json::to_writer(&mut output, &event)?;
         }
@@ -89,7 +103,7 @@ async fn pit_ghost_at(
         if frame.timestamp_ms > timestamp_ms {
             break;
         }
-        machine.apply(frame)?;
+        machine.apply_recorded(frame)?;
     }
     let prediction = predict_pit_exit(&machine.race_state(), driver, loss)?;
     let mut output = io::stdout().lock();
@@ -155,11 +169,8 @@ async fn main() -> Result<()> {
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
         [cmd, options @ ..] if cmd == "serve" => serve(options).await?,
         [cmd, url, path] if cmd == "download" => {
-            let client = HttpClient::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .read_timeout(Duration::from_secs(60))
-                .build()?;
-            let frames = download_archive(&client, url, path).await?;
+            let token = std::env::var("F1_TV_JWT").ok();
+            let frames = download_session(url, path, token.as_deref()).await?;
             tracing::info!(frames, path, "saved timing archive");
         }
         [cmd, path] if cmd == "replay" => replay_file(path, false).await?,

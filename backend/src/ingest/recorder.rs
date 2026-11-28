@@ -1,12 +1,25 @@
 //! Live recording using the same newline-delimited RawFrame contract as archives.
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use async_compression::tokio::write::ZstdEncoder;
 use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 use super::RawFrame;
+use super::replay::MAX_RECORD_BYTES;
+
+/// Encode the JSONL contract shared by live recordings and downloaded archives.
+pub(super) fn encode_record(frame: &RawFrame, line: &mut Vec<u8>) -> Result<()> {
+    line.clear();
+    serde_json::to_writer(&mut *line, frame)?;
+    ensure!(
+        line.len() <= MAX_RECORD_BYTES,
+        "recording row exceeds {MAX_RECORD_BYTES} bytes"
+    );
+    line.push(b'\n');
+    Ok(())
+}
 
 /// Writes are awaited in source order so a slow disk applies backpressure.
 pub struct Recorder {
@@ -27,9 +40,7 @@ impl Recorder {
     }
 
     pub async fn write(&mut self, frame: &RawFrame) -> Result<()> {
-        self.line.clear();
-        serde_json::to_writer(&mut self.line, frame)?;
-        self.line.push(b'\n');
+        encode_record(frame, &mut self.line)?;
         self.encoder
             .write_all(&self.line)
             .await

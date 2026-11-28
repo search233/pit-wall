@@ -16,19 +16,23 @@
 
 ## 下载历史分站
 
-在 F1 官方静态归档的赛季索引（如 `https://livetiming.formula1.com/static/2024/Index.json`）中选择分站及场次。将场次的 `Path` 接到 `https://livetiming.formula1.com/static/` 后，得到包含年份、分站和场次的目录 URL。下面的命令会提示输入该 URL，下载十个计时频道并按时间合并成回放文件：
+官方历史频道需要有效的 F1 TV 订阅令牌。在赛季索引（例如 `https://livetiming.formula1.com/static/2024/Index.json`）中找到场次的 `Path`，将它接到 `https://livetiming.formula1.com/static/` 后即可得到场次目录。例如，2024 澳洲正赛的目录为 `https://livetiming.formula1.com/static/2024/2024-03-24_Australian_Grand_Prix/2024-03-24_Race/`。以下命令隐藏令牌输入，并将场次的十个计时频道合并为回放文件。
 
 ```bash
 mkdir -p recordings
+read -rsp 'F1 TV JWT: ' F1_TV_JWT
+echo
+export F1_TV_JWT
 read -rp '场次目录 URL: ' session_url
 cargo run --locked -p pit-wall-backend -- download "$session_url" recordings/race.jsonl.zst
+unset F1_TV_JWT
 ```
 
 下载完成后，在页面 **数据源** 中加载 `recordings/race.jsonl.zst`。
 
 ## 实时模式与录制
 
-`./scripts/dev.sh --live` 启动后直接订阅公开频道。也可以在已启动的页面选择 **数据源 → 切换至实时源**。要订阅车辆坐标、车载遥测和进站序列，在启动前将自己的有效 F1 TV JWT 传给后端。以下 Bash 示例隐藏输入，并将本场收到的原始帧录到新文件：
+`./scripts/dev.sh --live` 启动后通过 SignalR Core 订阅公开频道。匿名可用数据随场次而异。也可以在已启动的页面选择 **数据源 → 切换至实时源**。要订阅车辆坐标、车载遥测和进站序列，在启动前将自己的有效 F1 TV JWT 传给后端。以下 Bash 示例隐藏输入，并将本场收到的原始帧录到新文件：
 
 ```bash
 mkdir -p recordings
@@ -39,7 +43,7 @@ export F1_TV_JWT
 unset F1_TV_JWT
 ```
 
-省略 `--record` 即可只观看。录制路径须使用新文件名。鉴权被拒时客户端会退回公开频道。可从 [本地状态接口](http://127.0.0.1:5173/api/status) 查看上游连接、已订阅频道和录制状态。结束录制后，可在 **数据源** 中加载该文件回放。
+省略 `--record` 即可只观看。录制路径须使用新文件名。鉴权被拒时客户端会退回公开频道。可从 [本地状态接口](http://127.0.0.1:5173/api/status) 查看上游连接、已订阅频道和录制状态。每次重连收到的完整订阅快照也会写入录制，回放时按该快照恢复比赛状态。结束录制后，可在 **数据源** 中加载该文件回放。
 
 ## 操作速查
 
