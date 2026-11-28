@@ -175,6 +175,21 @@ fn missing_absolute_gap_can_use_an_adjacent_interval() -> Result<()> {
 }
 
 #[test]
+fn unexplained_gaps_in_the_classification_cannot_promote_a_car() -> Result<()> {
+    for lines in [
+        json!({"44":{"Position":3,"GapToLeader":"+15.0"}}),
+        json!({"1":{"Position":1},"44":{"Position":3,"GapToLeader":"+15.0"}}),
+        json!({"1":{"Position":1},"44":{"Position":1}}),
+    ] {
+        assert!(matches!(
+            predict_pit_exit(&race(lines, "1")?, "44", Some(0.0)),
+            Err(PredictionError::IncompleteTiming(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn missing_or_contradictory_timing_cannot_yield_a_false_exact_rank() -> Result<()> {
     let mut lines = field();
     lines["16"]["GapToLeader"] = json!("OUT");

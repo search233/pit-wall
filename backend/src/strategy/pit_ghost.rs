@@ -119,8 +119,7 @@ fn classify<'a>(
         }
     };
     if previous.is_some_and(|prev| {
-        prev.position == position
-            || prev.laps_down > laps_down
+        prev.laps_down > laps_down
             || (prev.laps_down == laps_down
                 && prev.time_ms.zip(time_ms).is_some_and(|(a, b)| a > b))
     }) {
@@ -159,12 +158,18 @@ pub fn predict_pit_exit(
     let mut ranked: Vec<_> = state
         .drivers
         .iter()
-        .filter_map(|d| Some((running_position(d)?, d)))
+        .filter_map(|d| Some((d.position.filter(|p| *p > 0)?, d)))
         .collect();
     ranked.sort_by_key(|(p, _)| *p);
     let mut field = Vec::with_capacity(ranked.len());
-    for (position, driver) in ranked {
-        field.push(classify(driver, position, field.last())?);
+    for (index, (position, driver)) in ranked.into_iter().enumerate() {
+        // A retired car explains a missing running place. A missing timing row does not.
+        if usize::try_from(position).ok() != Some(index + 1) {
+            return Err(PredictionError::IncompleteTiming(driver.number.clone()));
+        }
+        if running_position(driver).is_some() {
+            field.push(classify(driver, position, field.last())?);
+        }
     }
     let original = field
         .iter()
