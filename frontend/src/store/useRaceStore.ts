@@ -9,7 +9,7 @@ import type { LoadReplayRequest } from '../types/generated/LoadReplayRequest'
 type Command =
   'play' | 'pause' | 'speed' | 'seek' | 'load' | 'startLive' | 'stopLive'
 type Body = ReplaySeekRequest | ReplaySpeedRequest | LoadReplayRequest
-type Connection = 'connecting' | 'connected' | 'reconnecting' | 'offline'
+export type Connection = 'connecting' | 'connected' | 'reconnecting' | 'offline'
 
 interface RaceStore {
   previousFrame: PitWallFrame | null
@@ -57,6 +57,7 @@ export function createRaceStore() {
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
       url.searchParams.set('delay_ms', String(requested))
       url.searchParams.set('confirm_delay', 'true')
+      url.searchParams.set('timeline_resets', 'true')
       const ws = new WebSocket(url)
       socket = ws
       ws.onopen = () => {
@@ -73,6 +74,21 @@ export function createRaceStore() {
           return
         }
         if (!value || typeof value !== 'object') return
+        if (value.type === 'timeline_reset') {
+          statusRequest++
+          polling?.abort()
+          polling = null
+          set((old) => ({
+            timeline: old.timeline + 1,
+            frame: null,
+            previousFrame: null,
+            focus: null,
+            comparison: null,
+            status: null,
+          }))
+          void refresh()
+          return
+        }
         if ('delay_ms' in value) {
           pendingAcks = Math.max(0, pendingAcks - 1)
           return

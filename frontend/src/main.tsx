@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { useRaceStore } from './store/useRaceStore'
+import { liveSourceRunning, sourceIndicator } from './store/sourceStatus'
 import { FlagBanner, RaceControl, Weather } from './components/RaceControl'
 import { Strategy, TimingTower } from './components/TimingTower'
 import { TrackMap } from './components/TrackMap'
@@ -15,6 +16,8 @@ function App() {
   const [path, setPath] = useState('fixtures/session.jsonl.zst')
   useEffect(start, [start])
   const state = frame?.state
+  const indicator = sourceIndicator(connection, status)
+  const liveRunning = liveSourceRunning(status)
   return (
     <div className="console font-mono tabular-nums">
       <nav className="topbar">
@@ -27,16 +30,10 @@ function App() {
           PIT WALL
         </div>
         <div className="source">
-          <span className={'link ' + connection}>
+          <span className={'link ' + indicator.state} role="status">
             <i />
-            {
-              {
-                connected: '已连接',
-                connecting: '连接中',
-                reconnecting: '重连中',
-                offline: '离线',
-              }[connection]
-            }
+            {indicator.label}
+            {frame && status?.mode === 'live' && indicator.state !== 'connected' && ' · 缓存画面'}
           </span>
           <details>
             <summary>数据源 ▾</summary>
@@ -57,14 +54,10 @@ function App() {
                 <button disabled={busy || !path.trim()}>加载回放</button>
               </form>
               <button
-                disabled={busy}
-                onClick={() =>
-                  void command(
-                    status?.mode === 'live' ? 'stopLive' : 'startLive',
-                  )
-                }
+                disabled={busy || !status}
+                onClick={() => void command(liveRunning ? 'stopLive' : 'startLive')}
               >
-                {status?.mode === 'live' ? '断开实时源' : '切换至实时源'}
+                {liveRunning ? '断开实时源' : '切换至实时源'}
               </button>
             </div>
           </details>

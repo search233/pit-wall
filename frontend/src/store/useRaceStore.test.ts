@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createRaceStore } from './useRaceStore'
 import type { DriverState } from '../types/generated/DriverState'
 import type { PitWallFrame } from '../types/generated/PitWallFrame'
+import type { TimelineReset } from '../types/generated/TimelineReset'
 
 class Socket {
   static OPEN = 1
@@ -134,6 +135,32 @@ it('reconnects with exponential backoff and restores the delay before receiving 
   vi.advanceTimersByTime(60000)
   expect(Socket.all).toHaveLength(3)
 })
+it('clears a shared timeline reset immediately while retaining the socket and pending delay', () => {
+  const ws = Socket.all[0]
+  expect(ws.url.searchParams.get('timeline_resets')).toBe('true')
+  ws.opened()
+  ws.deliver(sample(1))
+  ws.deliver(sample(2))
+  store.getState().compare('4')
+  const before = store.getState().timeline
+  const reset: TimelineReset = { type: 'timeline_reset' }
+  ws.deliver(reset)
+  expect(store.getState()).toMatchObject({
+    frame: null, previousFrame: null, focus: null, comparison: null, timeline: before + 1,
+  })
+  expect(Socket.all).toHaveLength(1)
+
+  store.getState().setDelayMs(1000)
+  ws.deliver(reset)
+  ws.deliver(sample(3))
+  expect(store.getState().frame).toBeNull()
+  expect(store.getState().delayMs).toBe(1000)
+  ws.deliver({ delay_ms: 1000 })
+  ws.deliver(sample(1, ['16']))
+  expect(store.getState().focus).toBe('16')
+  expect(store.getState().previousFrame).toBeNull()
+})
+
 it('applies delay changes made during the handshake', () => {
   const ws = Socket.all[0]
   store.getState().setDelayMs(1000)

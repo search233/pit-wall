@@ -7,6 +7,7 @@ export function ControlBar() {
   const [target, draft] = useState<number | null>(null)
   const replay = status?.mode === 'replay' && !!status.file
   const duration = status?.duration_ms ?? 0
+  const message = error ?? status?.last_error
   const commit = () => {
     if (target !== null) {
       void command('seek', { target_timestamp_ms: target })
@@ -15,9 +16,9 @@ export function ControlBar() {
   }
   return (
     <footer className="controls">
-      {error && (
+      {message && (
         <p className="error" role="alert">
-          {error}
+          {message}
         </p>
       )}
       <div className="delay">
