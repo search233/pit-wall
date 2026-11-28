@@ -9,12 +9,15 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::get};
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
 use pit_wall_backend::buffer::DelayRing;
-use pit_wall_backend::ingest::RawFrame;
 use pit_wall_backend::ingest::recorder::Recorder;
 use pit_wall_backend::ingest::replay::Recording;
 use pit_wall_backend::ingest::signalr::{SignalRConfig, SignalREvent, run_client};
+use pit_wall_backend::ingest::{RawFrame, SUBSCRIPTION_SNAPSHOT};
 use pit_wall_backend::server::playback::{ConnectionStatus, Playback, PlaybackPhase, SourceMode};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -63,9 +66,8 @@ async fn negotiate(
     }
 
     let mut response = Json(json!({
-        "Url":"/signalr","ConnectionToken": TOKEN,"ConnectionId":"mock-id",
-        "KeepAliveTimeout":20.0,"DisconnectTimeout":30.0,"TryWebSockets":true,
-        "ProtocolVersion":"1.5","TransportConnectTimeout":5.0
+        "connectionToken": TOKEN,"connectionId":"mock-id","negotiateVersion":1,
+        "availableTransports":[{"transport":"WebSockets","transferFormats":["Text"]}]
     }))
     .into_response();
     for cookie in ["affinity=one; Path=/; HttpOnly", "route=two; Path=/signalr"] {
@@ -97,10 +99,14 @@ impl Mock {
     async fn start() -> Result<Self> {
         let (tx, events) = mpsc::unbounded_channel();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let base = format!("http://{}/signalr", listener.local_addr()?);
+        let base = format!("http://{}/signalrcore", listener.local_addr()?);
         let app = Router::new()
-            .route("/signalr/negotiate", get(negotiate))
-            .route("/signalr/connect", get(connect))
+            .route(
+                "/signalrcore/negotiate",
+                post(negotiate)
+                    .options(|| async { [(header::SET_COOKIE, "preflight=affinity; Path=/")] }),
+            )
+            .route("/signalrcore", get(connect))
             .with_state(tx);
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         Ok(Self {
@@ -122,7 +128,15 @@ impl Mock {
         let Exchange::Negotiate(params, headers, tx) = self.request().await? else {
             bail!("expected negotiate");
         };
-        check_common(&params, &headers, jwt)?;
+        assert_eq!(
+            params.get("negotiateVersion").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
+            Some("preflight=affinity")
+        );
+        check_auth(&headers, jwt)?;
         tx.send(status)
             .map_err(|_| anyhow::anyhow!("negotiation abandoned"))?;
         Ok(())
@@ -133,34 +147,30 @@ impl Mock {
         let Exchange::Connect(params, headers, mut socket) = self.request().await? else {
             bail!("expected WS connect");
         };
-        check_common(&params, &headers, jwt)?;
-        assert_eq!(
-            params.get("connectionToken").map(String::as_str),
-            Some(TOKEN)
-        );
-        assert_eq!(
-            params.get("transport").map(String::as_str),
-            Some("webSockets")
-        );
+        check_auth(&headers, jwt)?;
+        assert_eq!(params.get("id").map(String::as_str), Some(TOKEN));
         let cookies = headers
             .get(header::COOKIE)
             .context("missing affinity cookies")?
             .to_str()?;
         let mut pairs: Vec<_> = cookies.split(';').map(str::trim).collect();
         pairs.sort();
-        assert_eq!(pairs, ["affinity=one", "route=two"]);
+        assert_eq!(pairs, ["affinity=one", "preflight=affinity", "route=two"]);
 
-        send_json(&mut socket, json!({"C":"d-0","S":1,"M":[]})).await?;
-        let message = socket
-            .recv()
-            .await
-            .context("closed before subscription")??;
-        let invocation: Value = serde_json::from_str(message.to_text()?)?;
-        assert_eq!(invocation["H"], "Streaming");
-        assert_eq!(invocation["M"], "Subscribe");
-        assert!(invocation["I"] == 1 || invocation["I"] == "1");
+        assert_eq!(
+            recv_json(&mut socket).await?,
+            json!({"protocol":"json","version":1})
+        );
+        // Handshake and ping can arrive together.
+        socket
+            .send(Message::Text("{}\x1e{\"type\":6}\x1e".into()))
+            .await?;
+        let invocation = recv_json(&mut socket).await?;
+        assert_eq!(invocation["type"], 1);
+        assert_eq!(invocation["target"], "Subscribe");
+        assert_eq!(invocation["invocationId"], "1");
         check_topics(
-            serde_json::from_value(invocation["A"][0].clone())?,
+            serde_json::from_value(invocation["arguments"][0].clone())?,
             jwt.is_some(),
         );
         Ok(*socket)
@@ -173,17 +183,7 @@ impl Drop for Mock {
     }
 }
 
-fn check_common(params: &Params, headers: &HeaderMap, jwt: Option<&str>) -> Result<()> {
-    assert_eq!(
-        params.get("clientProtocol").map(String::as_str),
-        Some("1.5")
-    );
-    let hubs: Value = serde_json::from_str(
-        params
-            .get("connectionData")
-            .context("missing connectionData")?,
-    )?;
-    assert_eq!(hubs, json!([{"name":"Streaming"}]));
+fn check_auth(headers: &HeaderMap, jwt: Option<&str>) -> Result<()> {
     let bearer = jwt.map(|v| format!("Bearer {v}"));
     assert_eq!(
         headers
@@ -205,8 +205,26 @@ fn check_topics(mut channels: Vec<String>, paid: bool) {
     assert_eq!(channels, expected);
 }
 
+async fn recv_json(ws: &mut WebSocket) -> Result<Value> {
+    let msg = ws.recv().await.context("closed before hub message")??;
+    let text = msg
+        .to_text()?
+        .strip_suffix('\x1e')
+        .context("missing record separator")?;
+    Ok(serde_json::from_str(text)?)
+}
+
+fn completion(topics: Value) -> Value {
+    json!({"type":3,"invocationId":"1","result":topics})
+}
+
+fn feed(topic: &str, payload: Value, utc: &str) -> Value {
+    json!({"type":1,"target":"feed","arguments":[topic,payload,utc]})
+}
+
 async fn send_json(ws: &mut WebSocket, value: Value) -> Result<()> {
-    ws.send(Message::Text(value.to_string().into())).await?;
+    ws.send(Message::Text(format!("{value}\x1e").into()))
+        .await?;
     Ok(())
 }
 
@@ -214,6 +232,10 @@ async fn connected(events: &mut mpsc::Receiver<SignalREvent>, paid: bool) -> Res
     while let Some(event) = events.recv().await {
         if let SignalREvent::Connected { channels } = event {
             check_topics(channels, paid);
+            let Some(SignalREvent::Frame(snapshot)) = events.recv().await else {
+                bail!("missing subscription snapshot")
+            };
+            assert_eq!(snapshot.topic, SUBSCRIPTION_SNAPSHOT);
             return Ok(());
         }
     }
@@ -243,20 +265,29 @@ async fn public_stream_handshake_keepalive_and_live_recording_replay() -> Result
         let mut ws = mock.subscribe(None).await?;
         send_json(
             &mut ws,
-            json!({"I":"1","R":{"SessionInfo":{"Name":"Mock race"}}}),
+            completion(json!({"SessionInfo":{"Name":"Mock race","Key":123}})),
         )
         .await?;
-        send_json(&mut ws, json!({})).await?;
+        send_json(&mut ws, json!({"type":6})).await?;
         ws.send(Message::Ping(b"keepalive".as_slice().into()))
             .await?;
         let pong = ws.recv().await.context("missing pong")??;
         assert!(matches!(pong, Message::Pong(body) if body == b"keepalive"[..]));
 
         let last = 60;
-        let messages: Vec<_> = (1..=last).map(|lap| json!({
-            "H":"Streaming","M":"feed","A":["LapCount",{"CurrentLap":lap},"2025-06-01T14:00:01Z"]
-        })).collect();
-        send_json(&mut ws, json!({"C":"d-1","M":messages})).await?;
+        let messages: String = (1..=last)
+            .map(|lap| {
+                format!(
+                    "{}\x1e",
+                    feed(
+                        "LapCount",
+                        json!({"CurrentLap":lap}),
+                        "2025-06-01T14:00:01Z"
+                    )
+                )
+            })
+            .collect();
+        ws.send(Message::Text(messages.into())).await?;
         let mut check = interval(Duration::from_millis(10));
         loop {
             check.tick().await;
@@ -280,8 +311,8 @@ async fn public_stream_handshake_keepalive_and_live_recording_replay() -> Result
         assert!(!replay.recording);
         let frames = read_recording(&path).await?;
         assert_eq!(frames.len(), last as usize + 1);
-        assert_eq!(frames[0].topic, "SessionInfo");
-        assert_eq!(frames[0].payload["Name"], "Mock race");
+        assert_eq!(frames[0].topic, SUBSCRIPTION_SNAPSHOT);
+        assert_eq!(frames[0].payload["SessionInfo"]["Name"], "Mock race");
         for (index, frame) in frames[1..].iter().enumerate() {
             assert_eq!(frame.topic, "LapCount");
             assert_eq!(frame.payload, json!({"CurrentLap":index+1}));
@@ -300,19 +331,27 @@ async fn authenticated_subscription_includes_high_frequency_channels() -> Result
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run_client(mock.config(Some(JWT))?, send, cancel.clone()));
         let mut ws = mock.subscribe(Some(JWT)).await?;
-        send_json(&mut ws, json!({"R":{},"I":1})).await?;
+        send_json(&mut ws, completion(json!({}))).await?;
         connected(&mut events, true).await?;
-        send_json(&mut ws, json!({"M":[{"H":"Streaming","M":"feed","A":["CarData.z","AQIDBA==","2025-06-01T00:00:00Z"]}]})).await?;
+        send_json(
+            &mut ws,
+            feed("CarData.z", json!("AQIDBA=="), "2025-06-01T00:00:00Z"),
+        )
+        .await?;
         loop {
             if let SignalREvent::Frame(f) = events.recv().await.context("missing telemetry")? {
-                assert_eq!((f.topic.as_str(), f.payload.as_str()), ("CarData.z",Some("AQIDBA==")));
+                assert_eq!(
+                    (f.topic.as_str(), f.payload.as_str()),
+                    ("CarData.z", Some("AQIDBA=="))
+                );
                 break;
             }
         }
         cancel.cancel();
         task.await??;
         Ok::<_, anyhow::Error>(())
-    }).await?
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -324,15 +363,162 @@ async fn rejected_paid_subscription_retries_anonymous_without_forwarding_credent
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run_client(mock.config(Some(JWT))?, tx, cancel.clone()));
         let mut paid = mock.subscribe(Some(JWT)).await?;
-        send_json(&mut paid, json!({"I":"1","E":"Unauthorized"})).await?;
+        send_json(
+            &mut paid,
+            json!({"type":3,"invocationId":"1","error":"Unauthorized"}),
+        )
+        .await?;
         let mut free = mock.subscribe(None).await?;
-        send_json(&mut free, json!({"I":"1","R":{}})).await?;
+        send_json(&mut free, completion(json!({}))).await?;
         connected(&mut events, false).await?;
         cancel.cancel();
         task.await??;
         Ok::<_, anyhow::Error>(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn resubscribing_replaces_all_topics_and_the_recording_replays_the_boundary() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let mut mock = Mock::start().await?;
+        let ring = DelayRing::default();
+        let playback = Playback::with_signalr(ring.clone(), mock.config(None)?);
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("two-sessions.zst");
+        playback.start_live(Some(file.clone())).await?;
+        let mut first = mock.subscribe(None).await?;
+        send_json(
+            &mut first,
+            completion(json!({
+                "SessionInfo":{"Key":10,"Name":"Practice"},
+                "LapCount":{"CurrentLap":19},
+                "TimingData":{"Lines":{"4":{"Position":"1","Retired":true}}}
+            })),
+        )
+        .await?;
+        let mut poll = interval(Duration::from_millis(10));
+        loop {
+            poll.tick().await;
+            if ring
+                .get_at_delay(0)
+                .await
+                .is_some_and(|f| f.state.current_lap == Some(19))
+            {
+                break;
+            }
+        }
+        send_json(&mut first, json!({"type":7,"allowReconnect":true})).await?;
+        let mut next = mock.subscribe(None).await?;
+        send_json(
+            &mut next,
+            completion(json!({
+                "SessionInfo":{"Key":11,"Name":"Race"},
+                "TimingData":{"Lines":{"44":{"Position":"1"}}}
+            })),
+        )
+        .await?;
+        let live = loop {
+            poll.tick().await;
+            if let Some(frame) = ring.get_at_delay(0).await
+                && frame.state.session_name.as_deref() == Some("Race")
+            {
+                break frame;
+            }
+        };
+        assert_eq!(live.state.current_lap, None);
+        assert_eq!(live.state.drivers.len(), 1);
+        assert_eq!(live.state.drivers[0].number, "44");
+        assert_eq!(ring.len().await, 1);
+        playback.load(file).await?;
+        playback.seek(0).await?;
+        assert_eq!(
+            ring.get_at_delay(0)
+                .await
+                .context("practice")?
+                .state
+                .current_lap,
+            Some(19)
+        );
+        playback.seek(live.timestamp_ms).await?;
+        assert_eq!(
+            ring.get_at_delay(0).await.context("race")?.state,
+            live.state
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[test]
+fn same_session_snapshots_replace_omitted_values_and_sparse_identity_updates_start_new_sessions()
+-> Result<()> {
+    use pit_wall_backend::state::RaceStateMachine;
+    let mut machine = RaceStateMachine::default();
+    let mut apply = |topic: &str, payload: Value| -> Result<_> {
+        machine.apply(RawFrame {
+            timestamp_ms: 0,
+            topic: topic.into(),
+            payload,
+        })?;
+        Ok((machine.session_revision(), machine.race_state()))
+    };
+    apply(
+        SUBSCRIPTION_SNAPSHOT,
+        json!({"SessionInfo":{"Key":7, "Name":"Race"}, "LapCount":{"CurrentLap":2}}),
+    )?;
+    let (revision, state) = apply(
+        SUBSCRIPTION_SNAPSHOT,
+        json!({"SessionInfo":{"Key":7}, "TimingData":{"Lines":{"4":{"Position":"1"}}}}),
+    )?;
+    assert_eq!(revision, 0);
+    assert!(state.current_lap.is_none());
+    assert!(state.session_name.is_none());
+    assert_eq!(state.drivers.len(), 1);
+    let (revision, state) = apply("SessionInfo", json!({"Key":8,"Name":"Practice"}))?;
+    assert_eq!(revision, 1);
+    assert!(state.drivers.is_empty());
+    Ok(())
+}
+
+#[test]
+fn authoritative_snapshot_preserves_the_age_of_only_matching_samples_in_the_same_session()
+-> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use flate2::{Compression, write::DeflateEncoder};
+    use pit_wall_backend::state::RaceStateMachine;
+    use std::io::Write;
+
+    let utc = "2026-01-01T10:00:00Z";
+    let compressed = |entries| -> Result<String> {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&serde_json::to_vec(
+            &json!({"Position":[{"Timestamp":utc,"Entries":entries}]}),
+        )?)?;
+        Ok(STANDARD.encode(encoder.finish()?))
+    };
+    let mut machine = RaceStateMachine::default();
+    for (timestamp_ms, key, entries) in [
+        (100, 7, json!({"4":{"X":54,"Y":89},"44":{"X":90,"Y":87}})),
+        (3000, 7, json!({"4":{"X":55}})),
+        (5000, 8, json!({"4":{"X":55}})),
+    ] {
+        machine.apply(RawFrame {
+            timestamp_ms,
+            topic: SUBSCRIPTION_SNAPSHOT.into(),
+            payload: json!({"SessionInfo":{"Key":key},"Position.z":compressed(entries)?}),
+        })?;
+        let cars = &machine.tree()["Position.z"]["Entries"];
+        assert_eq!(
+            cars["4"]["SessionTimeMs"],
+            if key == 7 { 100 } else { 5000 }
+        );
+        if timestamp_ms != 100 {
+            assert!(cars.get("44").is_none());
+            assert!(cars["4"].get("Y").is_none());
+        }
+    }
+    Ok(())
 }
 
 // Keep Tokio's virtual clock fixed during real socket I/O, with a wall-clock
@@ -373,20 +559,27 @@ async fn server_disconnect_then_failed_handshake_double_backoff_and_cancel_clean
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run_client(mock.config(None)?, tx, cancel.clone()));
         let mut ws = mock.subscribe(None).await?;
-        send_json(&mut ws, json!({"I":"1","R":{}})).await?;
+        send_json(&mut ws, completion(json!({}))).await?;
         connected(&mut events, false).await?;
         ws.send(Message::Close(None)).await?;
         drop(ws);
         reconnecting(&mut events).await?;
         expect_backoff(&mut mock, 800, 1000).await?;
-        mock.negotiation(StatusCode::SERVICE_UNAVAILABLE, None).await?;
+        mock.negotiation(StatusCode::SERVICE_UNAVAILABLE, None)
+            .await?;
         reconnecting(&mut events).await?;
         expect_backoff(&mut mock, 1600, 2000).await?;
         let mut resumed = mock.subscribe(None).await?;
-        send_json(&mut resumed, json!({"I":"1","R":{}})).await?;
+        send_json(&mut resumed, completion(json!({}))).await?;
         connected(&mut events, false).await?;
-        send_json(&mut resumed,json!({"M":[{"H":"Streaming","M":"feed","A":["TrackStatus",{"Status":"1"},"2025-06-01T00:00:03Z"]}]})).await?;
-        let Some(SignalREvent::Frame(frame)) = events.recv().await else { bail!("missing frame after reconnection"); };
+        send_json(
+            &mut resumed,
+            feed("TrackStatus", json!({"Status":"1"}), "2025-06-01T00:00:03Z"),
+        )
+        .await?;
+        let Some(SignalREvent::Frame(frame)) = events.recv().await else {
+            bail!("missing frame after reconnection");
+        };
         assert_eq!(frame.topic, "TrackStatus");
         resumed.send(Message::Close(None)).await?;
         drop(resumed);

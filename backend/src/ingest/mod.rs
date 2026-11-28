@@ -16,6 +16,9 @@ pub use flate2::read::DeflateDecoder;
 pub use reqwest::Client as HttpClient;
 pub use zstd::stream::read::Decoder as ZstdDecoder;
 
+/// A reserved recording topic containing the complete result of a live subscription.
+pub const SUBSCRIPTION_SNAPSHOT: &str = "$subscription";
+
 /// Session-relative milliseconds. Payloads retain their wire representation,
 /// including stringified array keys and the Base64 strings on compressed topics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

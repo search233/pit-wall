@@ -35,76 +35,79 @@ impl FrameClock {
     }
 }
 
-pub(super) struct Packet {
-    pub acknowledged: bool,
-    pub reconnect: bool,
-    pub frames: Vec<RawFrame>,
+pub(super) enum HubMessage {
+    Snapshot(RawFrame),
+    Feed(RawFrame),
+    Close,
+    Ignore,
 }
 
-pub(super) fn parse_envelope(
-    text: &str,
+pub(super) fn parse_message(
+    mut value: Value,
     channels: &[&str],
     clock: &mut FrameClock,
-) -> Attempt<Packet> {
-    let mut value: Value =
-        serde_json::from_str(text).map_err(|_| Fault::Retry("invalid SignalR JSON envelope"))?;
-    let ack = value["I"] == 1 || value["I"] == "1";
-    if ack && value.get("E").is_some_and(|v| !v.is_null()) {
-        return Err(Fault::Unauthorized);
-    }
-    let reconnect = ["D", "T"]
-        .iter()
-        .any(|key| value[*key] == 1 || value[*key] == true);
-    let mut frames = Vec::new();
-    if ack && let Some(snapshot) = value.get_mut("R").and_then(Value::as_object_mut) {
-        let time = clock.timestamp(None);
-        for &name in channels {
-            if let Some(payload) = snapshot.remove(name) {
-                frames.push(RawFrame {
-                    timestamp_ms: time,
-                    topic: name.to_owned(),
-                    payload,
-                });
+) -> Attempt<HubMessage> {
+    match value["type"].as_u64() {
+        Some(3) if value["invocationId"] == "1" => {
+            if let Some(reason) = value["error"].as_str() {
+                let reason = reason.to_ascii_lowercase();
+                if [
+                    "unauthori",
+                    "forbidden",
+                    "not authorized",
+                    "authentication",
+                    "permission",
+                    "access denied",
+                ]
+                .iter()
+                .any(|hint| reason.contains(hint))
+                {
+                    return Err(Fault::Unauthorized);
+                }
+                return Err(Fault::Retry("subscription failed"));
             }
+            let snapshot = value
+                .get_mut("result")
+                .and_then(Value::as_object_mut)
+                .ok_or(Fault::Retry("invalid subscription snapshot"))?;
+            snapshot.retain(|key, _| channels.contains(&key.as_str()));
+            Ok(HubMessage::Snapshot(RawFrame {
+                timestamp_ms: clock.timestamp(None),
+                topic: crate::ingest::SUBSCRIPTION_SNAPSHOT.into(),
+                payload: Value::Object(std::mem::take(snapshot)),
+            }))
         }
-    }
-    if let Some(messages) = value.get_mut("M").and_then(Value::as_array_mut) {
-        for msg in messages {
-            if !msg["H"]
+        Some(1)
+            if value["target"]
                 .as_str()
-                .is_some_and(|h| h.eq_ignore_ascii_case("Streaming"))
-                || !msg["M"]
-                    .as_str()
-                    .is_some_and(|m| m.eq_ignore_ascii_case("feed"))
-            {
-                continue;
-            }
-            let Some(args) = msg.get_mut("A").and_then(Value::as_array_mut) else {
-                continue;
-            };
+                .is_some_and(|s| s.eq_ignore_ascii_case("feed")) =>
+        {
+            let args = value["arguments"]
+                .as_array_mut()
+                .ok_or(Fault::Retry("invalid feed arguments"))?;
             let Some(name) = args
                 .first()
                 .and_then(Value::as_str)
-                .filter(|name| channels.contains(name))
+                .filter(|s| channels.contains(s))
             else {
-                continue;
+                return Ok(HubMessage::Ignore);
             };
             let topic = name.to_owned();
-            let t = clock.timestamp(args.get(2).and_then(Value::as_str));
-            if let Some(payload) = args.get_mut(1) {
-                frames.push(RawFrame {
-                    timestamp_ms: t,
-                    topic,
-                    payload: payload.take(),
-                });
-            }
+            let time = clock.timestamp(args.get(2).and_then(Value::as_str));
+            let payload = args
+                .get_mut(1)
+                .ok_or(Fault::Retry("missing feed payload"))?
+                .take();
+            Ok(HubMessage::Feed(RawFrame {
+                timestamp_ms: time,
+                topic,
+                payload,
+            }))
         }
+        Some(7) => Ok(HubMessage::Close),
+        Some(_) => Ok(HubMessage::Ignore),
+        None => Err(Fault::Retry("missing SignalR message type")),
     }
-    Ok(Packet {
-        acknowledged: ack,
-        reconnect,
-        frames,
-    })
 }
 
 #[cfg(test)]
@@ -125,20 +128,33 @@ mod tests {
     }
 
     #[test]
-    fn final_feed_is_delivered_before_hub_reconnect_and_filters_unsubscribed_topics() -> Attempt<()>
-    {
-        let envelope = json!({"D":1, "M":[
-            {"H":"Streaming","M":"feed","A":["LapCount",{"CurrentLap":7},"2024-01-01T12:00:00Z"]},
-            {"H":"Streaming","M":"feed","A":["CarData.z","payload","2024-01-01T12:00:00Z"]}
-        ]});
-        let packet = parse_envelope(
-            &envelope.to_string(),
-            &["LapCount"],
-            &mut FrameClock::default(),
-        )?;
-        assert!(packet.reconnect);
-        assert_eq!(packet.frames.len(), 1);
-        assert_eq!(packet.frames[0].payload["CurrentLap"], 7);
+    fn a_transient_subscription_error_keeps_the_current_credentials() {
+        let message = json!({"type":3, "invocationId":"1", "error":"Server unavailable"});
+        assert!(matches!(
+            parse_message(message, &[], &mut FrameClock::default()),
+            Err(Fault::Retry(_))
+        ));
+    }
+
+    #[test]
+    fn completion_preserves_the_authoritative_snapshot_and_filters_channels() -> Attempt<()> {
+        let mut clock = FrameClock::default();
+        let completion = json!({"type":3, "invocationId":"1", "result":{
+            "LapCount":{"CurrentLap":7},"CarData.z":"other"
+        }});
+        let HubMessage::Snapshot(snapshot) = parse_message(completion, &["LapCount"], &mut clock)?
+        else {
+            panic!("expected subscription snapshot");
+        };
+        assert_eq!(snapshot.payload, json!({"LapCount":{"CurrentLap":7}}));
+        assert!(matches!(
+            parse_message(
+                json!({"type":1,"target":"feed","arguments":["TeamRadio",{}]}),
+                &["LapCount"],
+                &mut clock
+            )?,
+            HubMessage::Ignore
+        ));
         Ok(())
     }
 }

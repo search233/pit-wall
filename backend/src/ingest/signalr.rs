@@ -1,18 +1,18 @@
-//! Classic F1 SignalR 1.5 transport. Every reconnect negotiates a new token
+//! F1 SignalR Core JSON transport. Every reconnect negotiates a new token
 //! and affinity cookies, then subscribes on a fresh WebSocket.
 
 mod protocol;
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{
-    Client, StatusCode, Url,
-    header::{AUTHORIZATION, COOKIE, HeaderValue, SET_COOKIE},
+    Client, Method, StatusCode, Url,
+    header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, SET_COOKIE},
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -22,10 +22,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 
 use super::RawFrame;
-use protocol::{FrameClock, parse_envelope};
+use protocol::{FrameClock, HubMessage, parse_message};
 
-const OFFICIAL_URL: &str = "https://livetiming.formula1.com/signalr";
-const CONNECTION_DATA: &str = r#"[{"name":"Streaming"}]"#;
+const OFFICIAL_URL: &str = "https://livetiming.formula1.com/signalrcore";
+const RECORD_SEPARATOR: char = '\u{1e}';
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const PING_PERIOD: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -59,7 +59,7 @@ impl SignalRConfig {
         Self::new(OFFICIAL_URL, jwt)
     }
 
-    /// The base is the HTTP(S) hub directory, e.g. /signalr on a mock server.
+    /// The base is the HTTP(S) hub directory, e.g. /signalrcore on a mock server.
     pub fn new(base_url: &str, jwt: Option<String>) -> Result<Self> {
         let base = Url::parse(base_url).context("invalid SignalR base URL")?;
         ensure!(
@@ -88,15 +88,13 @@ impl SignalRConfig {
         })
     }
 
-    fn endpoint(&self, name: &str) -> Attempt<Url> {
+    fn negotiate_url(&self) -> Attempt<Url> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| Fault::Retry("invalid hub directory"))?
             .pop_if_empty()
-            .push(name);
-        url.query_pairs_mut()
-            .append_pair("clientProtocol", "1.5")
-            .append_pair("connectionData", CONNECTION_DATA);
+            .push("negotiate");
+        url.query_pairs_mut().append_pair("negotiateVersion", "1");
         Ok(url)
     }
 }
@@ -135,17 +133,65 @@ fn http_failure(status: StatusCode) -> Fault {
 
 #[derive(Deserialize)]
 struct Negotiation {
-    #[serde(rename = "ConnectionToken")]
-    token: String,
+    #[serde(rename = "connectionToken")]
+    token: Option<String>,
+    #[serde(rename = "connectionId")]
+    id: String,
+    #[serde(default, rename = "negotiateVersion")]
+    version: u32,
+}
+
+fn update_cookies(cookies: &mut BTreeMap<String, String>, headers: &HeaderMap) {
+    for header in headers.get_all(SET_COOKIE) {
+        if let Some((name, value)) = header
+            .to_str()
+            .ok()
+            .and_then(|s| s.split(';').next())
+            .and_then(|pair| pair.trim().split_once('='))
+            && !name.is_empty()
+        {
+            cookies.insert(name.to_owned(), value.to_owned());
+        }
+    }
+}
+
+fn cookie_header(cookies: &BTreeMap<String, String>) -> Attempt<Option<HeaderValue>> {
+    if cookies.is_empty() {
+        return Ok(None);
+    }
+    let pairs = cookies
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut header =
+        HeaderValue::from_str(&pairs).map_err(|_| Fault::Retry("invalid affinity cookie"))?;
+    header.set_sensitive(true);
+    Ok(Some(header))
+}
+
+fn hub_text(value: Value) -> Message {
+    Message::text(format!("{value}{RECORD_SEPARATOR}"))
 }
 
 async fn connect(
     client: &Client,
     config: &SignalRConfig,
     auth: Option<&HeaderValue>,
-    channels: &[&str],
 ) -> Attempt<Socket> {
-    let mut negotiate = client.get(config.endpoint("negotiate")?);
+    let endpoint = config.negotiate_url()?;
+    // The F1 load balancer supplies affinity cookies even before negotiation.
+    let preflight = client
+        .request(Method::OPTIONS, endpoint.clone())
+        .send()
+        .await
+        .map_err(|_| Fault::Retry("negotiate preflight failed"))?;
+    let mut cookies = BTreeMap::new();
+    update_cookies(&mut cookies, preflight.headers());
+    let mut negotiate = client.post(endpoint);
+    if let Some(cookie) = cookie_header(&cookies)? {
+        negotiate = negotiate.header(COOKIE, cookie);
+    }
     if let Some(auth) = auth {
         negotiate = negotiate.header(AUTHORIZATION, auth);
     }
@@ -156,18 +202,7 @@ async fn connect(
     if !response.status().is_success() {
         return Err(http_failure(response.status()));
     }
-    let cookies = response
-        .headers()
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter_map(|header| {
-            let pair = header.to_str().ok()?.split(';').next()?.trim();
-            pair.split_once('=')
-                .filter(|(key, _)| !key.is_empty())
-                .map(|_| pair)
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
+    update_cookies(&mut cookies, response.headers());
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -181,16 +216,18 @@ async fn connect(
     }
     let negotiation: Negotiation =
         serde_json::from_slice(&body).map_err(|_| Fault::Retry("invalid negotiate response"))?;
-    if negotiation.token.is_empty() {
-        return Err(Fault::Retry("missing connection token"));
+    let id = match negotiation.version {
+        0 => Some(negotiation.id),
+        1 => negotiation.token,
+        _ => return Err(Fault::Retry("unsupported negotiation version")),
     }
-    let mut url = config.endpoint("connect")?;
+    .filter(|value| !value.is_empty())
+    .ok_or(Fault::Retry("missing connection token"))?;
+    let mut url = config.base.clone();
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme)
         .map_err(|_| Fault::Retry("invalid WebSocket URL"))?;
-    url.query_pairs_mut()
-        .append_pair("transport", "webSockets")
-        .append_pair("connectionToken", &negotiation.token);
+    url.query_pairs_mut().append_pair("id", &id);
     let mut request = url
         .as_str()
         .into_client_request()
@@ -198,21 +235,17 @@ async fn connect(
     if let Some(auth) = auth {
         request.headers_mut().insert(AUTHORIZATION, auth.clone());
     }
-    if !cookies.is_empty() {
-        let mut cookie = HeaderValue::from_str(&cookies)
-            .map_err(|_| Fault::Retry("invalid negotiate cookie"))?;
-        cookie.set_sensitive(true);
+    if let Some(cookie) = cookie_header(&cookies)? {
         request.headers_mut().insert(COOKIE, cookie);
     }
     let (mut socket, _) = connect_async(request).await.map_err(|error| match error {
         WsError::Http(response) => http_failure(response.status()),
         _ => Fault::Retry("WebSocket handshake failed"),
     })?;
-    let message = json!({"H":"Streaming", "M":"Subscribe", "A":[channels], "I":1});
     socket
-        .send(Message::text(message.to_string()))
+        .send(hub_text(json!({"protocol":"json", "version":1})))
         .await
-        .map_err(|_| Fault::Retry("Subscribe send failed"))?;
+        .map_err(|_| Fault::Retry("hub handshake send failed"))?;
     Ok(socket)
 }
 
@@ -237,6 +270,7 @@ async fn receive(
     let now = Instant::now();
     let ack_deadline = now + HANDSHAKE_TIMEOUT;
     let mut idle_deadline = now + IDLE_TIMEOUT;
+    let mut handshaken = false;
     let mut ping = interval_at(now + PING_PERIOD, PING_PERIOD);
     ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -250,7 +284,7 @@ async fn receive(
             () = cancel.cancelled() => return Err(Fault::Stop),
             () = events.closed() => return Err(Fault::Stop),
             () = sleep_until(deadline) => return Err(Fault::Retry("hub response timed out")),
-            _ = ping.tick() => { send(socket, Message::Ping(Default::default()), cancel).await?; continue; }
+            _ = ping.tick(), if handshaken => { send(socket, hub_text(json!({"type":6})), cancel).await?; continue; }
             incoming = socket.next() => incoming.ok_or(Fault::Retry("WebSocket closed"))?.map_err(|_| Fault::Retry("WebSocket read failed"))?,
         };
         idle_deadline = Instant::now() + IDLE_TIMEOUT;
@@ -271,20 +305,41 @@ async fn receive(
             }
             _ => continue,
         };
-        let packet = parse_envelope(&text, channels, clock)?;
-        // Finish delivering this received envelope on graceful stop while the
-        // recorder drains the bounded queue. An abandoned consumer cannot hang shutdown.
+        let records = text
+            .strip_suffix(RECORD_SEPARATOR)
+            .ok_or(Fault::Retry("unterminated SignalR message"))?;
+        // Preserve wire order, including when handshake, feed, ping and close
+        // records share one WebSocket message. Drain accepted records on stop.
         let deliver = async {
-            if packet.acknowledged && connected.is_none() {
-                *connected = Some(Instant::now());
-                events
-                    .send(SignalREvent::Connected {
-                        channels: channels.iter().map(|s| (*s).to_owned()).collect(),
-                    })
-                    .await
-                    .map_err(|_| Fault::Undelivered)?;
-            }
-            for frame in packet.frames {
+            for record in records.split(RECORD_SEPARATOR) {
+                let value: Value = serde_json::from_str(record)
+                    .map_err(|_| Fault::Retry("invalid SignalR JSON"))?;
+                if !handshaken {
+                    if !value.is_object()
+                        || value.get("error").is_some()
+                        || value.get("type").is_some()
+                    {
+                        return Err(Fault::Retry("hub handshake rejected"));
+                    }
+                    handshaken = true;
+                    send(socket, hub_text(json!({"type":1, "invocationId":"1", "target":"Subscribe", "arguments":[channels]})), cancel).await?;
+                    continue;
+                }
+                let frame = match parse_message(value, channels, clock)? {
+                    HubMessage::Snapshot(frame) => {
+                        *connected = Some(Instant::now());
+                        events
+                            .send(SignalREvent::Connected {
+                                channels: channels.iter().map(|s| (*s).to_owned()).collect(),
+                            })
+                            .await
+                            .map_err(|_| Fault::Undelivered)?;
+                        frame
+                    }
+                    HubMessage::Feed(frame) => frame,
+                    HubMessage::Close => return Err(Fault::Retry("hub closed connection")),
+                    HubMessage::Ignore => continue,
+                };
                 events
                     .send(SignalREvent::Frame(frame))
                     .await
@@ -300,9 +355,6 @@ async fn receive(
                 timeout(HANDSHAKE_TIMEOUT, deliver).await.map_err(|_| Fault::Undelivered)??;
                 return Err(Fault::Stop);
             }
-        }
-        if packet.reconnect {
-            return Err(Fault::Retry("hub requested reconnection"));
         }
     }
 }
@@ -346,7 +398,7 @@ pub async fn run_client(
             biased;
             () = cancel.cancelled() => break,
             () = events.closed() => break,
-            result = timeout(HANDSHAKE_TIMEOUT, connect(&client, &config, auth, &channels)) =>
+            result = timeout(HANDSHAKE_TIMEOUT, connect(&client, &config, auth)) =>
                 result.unwrap_or(Err(Fault::Retry("SignalR handshake timed out"))),
         };
         let mut connected = None;

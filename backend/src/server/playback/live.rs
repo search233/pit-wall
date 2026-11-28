@@ -18,6 +18,7 @@ pub(super) struct LiveSession {
     pub last_frame_ms: u64,
     pub last_error: Option<String>,
     pub dirty: bool,
+    session_changed: bool,
     pub events: mpsc::Receiver<SignalREvent>,
     machine: RaceStateMachine,
     recorder: Option<Recorder>,
@@ -42,6 +43,7 @@ impl LiveSession {
             last_frame_ms: 0,
             last_error: None,
             dirty: false,
+            session_changed: false,
             machine: RaceStateMachine::default(),
         }
     }
@@ -55,6 +57,9 @@ impl LiveSession {
 
     pub async fn publish(&mut self, ring: &DelayRing) {
         if self.dirty {
+            if std::mem::take(&mut self.session_changed) {
+                ring.clear().await;
+            }
             ring.push(Arc::new(self.machine.snapshot())).await;
             self.dirty = false;
         }
@@ -91,8 +96,10 @@ impl LiveSession {
                     self.fail(format!("writing live recording: {error:#}"));
                 }
                 let time = frame.timestamp_ms;
+                let revision = self.machine.session_revision();
                 match self.machine.apply(frame) {
                     Ok(()) => {
+                        self.session_changed |= revision != self.machine.session_revision();
                         self.last_frame_ms = time;
                         self.dirty = true;
                     }
