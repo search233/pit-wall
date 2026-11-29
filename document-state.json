@@ -1,0 +1,14 @@
+{
+  "https://www.fia.com/system/files/decision-document/2026_qatar_grand_prix_-_race_directors_competition_notes.pdf": {
+    "sha256": "61fae3b9f55f26aee0ceb2f7d0996a3ec577f9bd27978842a9a94c6add01a577",
+    "observed_from": "2026-11-26T18:06:00Z"
+  },
+  "https://www.fia.com/system/files/decision-document/2026_qatar_grand_prix_-_competition_notes_-_circuit_map_pit_lane_drawing_emergency_exits_map_and_red_zone.pdf": {
+    "sha256": "d4e6898c25a3e5e99643a84d176732fdf405319e1d6fcf4f27758c2fdfffd3d0",
+    "observed_from": "2026-11-26T18:08:00Z"
+  },
+  "https://www.fia.com/system/files/decision-document/2026_qatar_grand_prix_-_race_directors_competition_notes_v2.pdf": {
+    "sha256": "f235e38ab222e63c184089fa6766f16494df25fd367d3199eba37b5ed97a00c6",
+    "observed_from": "2026-11-27T12:23:00Z"
+  }
+}
