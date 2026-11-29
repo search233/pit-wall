@@ -2,12 +2,14 @@
 import type { Coordinates } from "./Coordinates";
 import type { DriverStatus } from "./DriverStatus";
 import type { Gap } from "./Gap";
+import type { MiniSectorPassage } from "./MiniSectorPassage";
 import type { Sector } from "./Sector";
 import type { Telemetry } from "./Telemetry";
+import type { TimingColor } from "./TimingColor";
 import type { TyreStint } from "./TyreStint";
 
 export type DriverState = { number: string, abbreviation: string | null, full_name: string | null, team_name: string | null, 
 /**
  * CSS hex color including the leading '#'.
  */
-team_color: string | null, position: number | null, status: DriverStatus, pit_lane_start: boolean, pit_stops: number | null, gap_to_leader: Gap | null, interval: Gap | null, last_lap_time: string | null, best_lap_time: string | null, sectors: Array<Sector>, tyre: TyreStint | null, coordinates: Coordinates | null, telemetry: Telemetry | null, };
+team_color: string | null, position: number | null, status: DriverStatus, pit_lane_start: boolean, pit_stops: number | null, gap_to_leader: Gap | null, interval: Gap | null, last_lap_time: string | null, best_lap_time: string | null, last_lap_color: TimingColor | null, best_lap_color: TimingColor | null, sectors: Array<Sector>, mini_sector_passage?: MiniSectorPassage, tyre: TyreStint | null, coordinates: Coordinates | null, telemetry: Telemetry | null, };

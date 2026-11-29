@@ -88,13 +88,24 @@ async fn rest_controls_drive_the_merged_websocket_timeline() -> Result<()> {
     assert_eq!(service.status().await?["phase"], "empty");
     assert_eq!(service.command("load", fixture()).await?["phase"], "paused");
     assert_eq!(service.status().await?["duration_ms"], 3000);
+    let initial = service.latest().await?;
+    assert_eq!(initial.timestamp_ms, 0);
+    assert_eq!(
+        initial
+            .state
+            .drivers
+            .first()
+            .and_then(|d| d.telemetry.as_ref())
+            .and_then(|t| t.gear),
+        Some(5)
+    );
     let sought = service
         .command("seek", json!({"target_timestamp_ms":2000}))
         .await?;
     assert_eq!(sought["phase"], "paused");
     assert_eq!(sought["position_ms"], 2000);
     let frame = service.latest().await?;
-    assert_eq!(frame.sequence, 10);
+    assert_eq!(frame.sequence, 17);
     let car = frame
         .state
         .drivers
@@ -102,7 +113,8 @@ async fn rest_controls_drive_the_merged_websocket_timeline() -> Result<()> {
         .find(|d| d.number == "44")
         .context("missing car")?;
     assert_eq!(car.telemetry.as_ref().and_then(|t| t.speed_kph), Some(285));
-    assert_eq!(car.coordinates.as_ref().and_then(|p| p.x), Some(120.0));
+    assert_eq!(car.telemetry.as_ref().and_then(|t| t.gear), Some(7));
+    assert_eq!(car.coordinates.as_ref().and_then(|p| p.x), Some(1260.0));
 
     assert_eq!(
         service.command("speed", json!({"speed":20.0})).await?["speed"],
@@ -119,21 +131,25 @@ async fn rest_controls_drive_the_merged_websocket_timeline() -> Result<()> {
         }
     })
     .await??;
-    assert_eq!(service.latest().await?.sequence, 12);
+    assert_eq!(service.latest().await?.sequence, 21);
 
     service
         .command("seek", json!({"target_timestamp_ms":999}))
         .await?;
     service.command("pause", Value::Null).await?;
     let rewound = service.latest().await?;
-    assert_eq!(rewound.sequence, 3);
-    assert!(
-        rewound
-            .state
-            .drivers
-            .iter()
-            .all(|d| d.telemetry.is_none() && d.coordinates.is_none())
+    assert_eq!((rewound.sequence, rewound.timestamp_ms), (6, 0));
+    let early = rewound
+        .state
+        .drivers
+        .first()
+        .context("missing initial car")?;
+    assert_eq!(
+        early.telemetry.as_ref().and_then(|t| t.speed_kph),
+        Some(216)
     );
+    assert_eq!(early.telemetry.as_ref().and_then(|t| t.gear), Some(5));
+    assert_eq!(early.coordinates.as_ref().and_then(|p| p.x), Some(120.0));
     Ok(())
 }
 
@@ -269,6 +285,6 @@ async fn portable_server_serves_bundled_assets_and_the_sample_replay() -> Result
     service
         .command("seek", json!({"target_timestamp_ms":2000}))
         .await?;
-    assert_eq!(service.latest().await?.sequence, 10);
+    assert_eq!(service.latest().await?.sequence, 17);
     Ok(())
 }

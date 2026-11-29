@@ -26,8 +26,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{advance, interval, timeout};
 use tokio_util::sync::CancellationToken;
 
-const FREE: [&str; 9] = [
+const FREE: [&str; 12] = [
     "TimingData",
+    "TimingStats",
+    "ExtrapolatedClock",
+    "Heartbeat",
     "TimingAppData",
     "TrackStatus",
     "RaceControlMessages",

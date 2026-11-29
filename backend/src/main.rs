@@ -169,6 +169,8 @@ async fn serve(args: &[String], desktop: bool) -> Result<()> {
     let (app, playback) = pit_wall_backend::server::service();
     if let Some(path) = live_output {
         playback.start_live(path).await?;
+    } else if desktop && let Err(error) = playback.start_live(None).await {
+        tracing::warn!(%error, "live timing unavailable; opening the race preview");
     }
     let bound = listener.local_addr()?;
     if desktop {
@@ -177,8 +179,6 @@ async fn serve(args: &[String], desktop: bool) -> Result<()> {
             .parent()
             .context("locating the portable application folder")?;
         std::env::set_current_dir(directory)?;
-        playback.load("fixtures/session.jsonl.zst".into()).await?;
-        playback.seek(0).await?;
         let url = format!("http://{bound}/");
         println!("F1 Pit Wall\n{url}\nPress Ctrl+C in this window to stop.");
         #[cfg(windows)]

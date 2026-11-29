@@ -192,7 +192,15 @@ impl Session {
     async fn open(path: PathBuf) -> anyhow::Result<Self> {
         let mut replay = Replay::open(&path).await?;
         let duration_ms = replay.duration_ms().await?;
-        let phase = if replay.prime().await? {
+        let mut machine = RaceStateMachine::default();
+        let mut dirty = false;
+        let more = replay
+            .restore_through(0, |frame| {
+                dirty |= machine.apply_recorded(frame)?;
+                Ok(())
+            })
+            .await?;
+        let phase = if more {
             PlaybackPhase::Paused
         } else {
             PlaybackPhase::Ended
@@ -201,11 +209,11 @@ impl Session {
             duration_ms,
             path,
             replay,
-            machine: RaceStateMachine::default(),
+            machine,
             phase,
             last_error: None,
             last_frame_ms: 0,
-            dirty: false,
+            dirty,
         })
     }
 
@@ -424,13 +432,14 @@ impl Actor {
     async fn handle(&mut self, command: Command) -> Reply {
         match command {
             Command::PrepareLoad(path, ticket) => self.prepare_load(path, ticket).await?,
-            Command::InstallReplay(session, ticket) => {
+            Command::InstallReplay(mut session, ticket) => {
                 if ticket.is_cancelled() {
                     return Err(PlaybackError::LoadSuperseded);
                 }
                 self.pending_load.take();
                 self.stop_live_if_active().await?;
                 self.ring.clear().await;
+                session.publish(&self.ring).await;
                 self.source = Source::Replay(Some(session));
             }
             Command::StartLive(path) => {
@@ -615,7 +624,7 @@ mod tests {
                 .await
                 .context("missing seek snapshot")?
                 .sequence,
-            6
+            11
         );
         let backward = playback.seek(500).await?;
         assert_eq!(backward.position_ms, 500);
@@ -623,7 +632,7 @@ mod tests {
             .get_at_delay(0)
             .await
             .context("missing earlier snapshot")?;
-        assert_eq!((first.sequence, first.timestamp_ms), (3, 0));
+        assert_eq!((first.sequence, first.timestamp_ms), (6, 0));
         assert_eq!(ring.len().await, 1);
         let ended = playback.seek(99_000).await?;
         assert_eq!(
@@ -635,7 +644,7 @@ mod tests {
                 .await
                 .context("missing final state")?
                 .sequence,
-            12
+            21
         );
         assert_eq!(playback.play().await?.phase, PlaybackPhase::Playing);
         playback.pause().await?;
@@ -666,7 +675,7 @@ mod tests {
             &ring.get_at_delay(0).await.context("history was cleared")?
         ));
         let loaded = p.load(fixture()).await?;
-        assert_eq!((loaded.position_ms, loaded.buffered_frames), (0, 0));
+        assert_eq!((loaded.position_ms, loaded.buffered_frames), (0, 1));
         Ok(())
     }
 

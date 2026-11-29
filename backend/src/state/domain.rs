@@ -16,18 +16,42 @@ pub struct PitWallFrame {
     pub pit_predictions:
         std::collections::BTreeMap<String, crate::strategy::pit_ghost::PitExitPrediction>,
     pub state: RaceState,
+    // Event UTC at this recording offset, when a timing heartbeat is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_utc: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RaceState {
     pub session_name: Option<String>,
+    pub session_year: Option<u32>,
+    // Scheduled UTC start identifies stale subscription snapshots between race weekends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_start_utc: Option<DateTime<Utc>>,
+    pub circuit_short_name: Option<String>,
+    pub circuit_key: Option<u32>,
+    pub meeting_name: Option<String>,
+    // Official session countdown at this frame's recording offset.
+    pub session_clock: Option<SessionClock>,
     pub current_lap: Option<u32>,
     pub total_laps: Option<u32>,
     pub flag: TrackFlag,
+    // Current local yellow flags, keyed by one-based marshalling sector.
+    #[serde(default)]
+    pub sector_flags: std::collections::BTreeMap<u32, SectorFlag>,
     pub drivers: Vec<DriverState>,
     pub messages: Vec<RaceControlMessage>,
     pub weather: Option<Weather>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionClock {
+    #[ts(type = "number")]
+    pub remaining_ms: u64,
+    pub running: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -41,6 +65,13 @@ pub enum TrackFlag {
     Red,
     VirtualSafetyCar,
     VirtualSafetyCarEnding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SectorFlag {
+    Yellow,
+    DoubleYellow,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -77,17 +108,42 @@ pub struct DriverState {
     pub interval: Option<Gap>,
     pub last_lap_time: Option<String>,
     pub best_lap_time: Option<String>,
+    pub last_lap_color: Option<TimingColor>,
+    pub best_lap_color: Option<TimingColor>,
     pub sectors: Vec<Sector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mini_sector_passage: Option<MiniSectorPassage>,
     pub tyre: Option<TyreStint>,
     pub coordinates: Option<Coordinates>,
     pub telemetry: Option<Telemetry>,
+}
+
+/// A crossing observed in a TimingData delta. Sector and segment indices are zero-based.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MiniSectorPassage {
+    pub sector_index: u32,
+    pub segment_index: u32,
+    pub segments_per_sector: [u32; 3],
+    // Recording offset of the crossing, independent of later frame updates.
+    #[ts(type = "number")]
+    pub timestamp_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Sector {
     pub index: u32,
     pub time: Option<String>,
+    pub time_color: Option<TimingColor>,
     pub segments: Vec<MiniSector>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingColor {
+    Yellow,
+    Green,
+    Purple,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

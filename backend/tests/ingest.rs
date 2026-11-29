@@ -36,7 +36,7 @@ fn reference() -> Result<Vec<RawFrame>> {
 
 async fn fixture_server(replacement: Option<(&str, StatusCode, &'static [u8])>) -> Result<String> {
     let mut files = HashMap::new();
-    for topic in TOPICS {
+    for topic in TOPICS.into_iter().filter(|&name| name != "TimingStats") {
         let name = format!("{topic}.jsonStream");
         let bytes = fs::read(fixtures().join("archive").join(&name))?;
         let mut headers = HeaderMap::new();
@@ -116,17 +116,45 @@ fn check_elapsed(start: Instant, milliseconds: u64) {
 }
 
 #[tokio::test]
-async fn downloads_ten_topics_sorts_ties_and_replays_the_reference_timeline() -> Result<()> {
+async fn includes_available_timing_stats_in_the_downloaded_recording() -> Result<()> {
+    let url = fixture_server(Some((
+        "TimingStats.jsonStream",
+        StatusCode::OK,
+        br#"00:00:01.100{"Lines":{"44":{"BestSectors":[{"Value":"21.100","Position":1}]}}}"#,
+    )))
+    .await?;
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("with-stats.jsonl.zst");
+    download_archive(&HttpClient::new(), &url, &output).await?;
+    let decoded = zstd::Decoder::new(fs::File::open(output)?)?;
+    let frames = BufReader::new(decoded)
+        .lines()
+        .map(|line| Ok(serde_json::from_str::<RawFrame>(&line?)?))
+        .collect::<Result<Vec<_>>>()?;
+    let stats = frames
+        .iter()
+        .find(|frame| frame.topic == "TimingStats")
+        .context("missing optional statistics")?;
+    assert_eq!(stats.timestamp_ms, 1100);
+    assert_eq!(
+        stats.payload["Lines"]["44"]["BestSectors"][0]["Position"],
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn downloads_archive_without_optional_stats_and_replays_the_reference_timeline() -> Result<()>
+{
     let url = fixture_server(None).await?;
     let temp = tempfile::tempdir()?;
     let output = temp.path().join("session.jsonl.zst");
     // A custom archive remains anonymous even when the CLI has an F1 token.
+    let expected = reference()?;
     assert_eq!(
         download_session(&url, &output, Some("test-token")).await?,
-        12
+        expected.len()
     );
-
-    let expected = reference()?;
     let mut replay = Replay::open(&output).await?;
     tokio::time::pause();
     replay.control().play();
@@ -137,7 +165,8 @@ async fn downloads_ten_topics_sorts_ties_and_replays_the_reference_timeline() ->
 
     for (topic, pointer, value) in [
         ("Position.z", "/Position/0/Entries/44/X", 120),
-        ("CarData.z", "/Entries/0/Cars/44/Channels/2", 285),
+        ("CarData.z", "/Entries/0/Cars/44/Channels/2", 216),
+        ("CarData.z", "/Entries/0/Cars/44/Channels/3", 5),
     ] {
         let encoded = expected
             .iter()
@@ -203,7 +232,8 @@ async fn pause_resume_and_rate_changes_preserve_the_fraction_of_a_gap() -> Resul
     let mut replay = Replay::open(fixtures().join("session.jsonl.zst")).await?;
     let control = replay.control();
     control.play();
-    for _ in 0..3 {
+    let frames = reference()?;
+    for _ in frames.iter().take_while(|f| f.timestamp_ms == 0) {
         assert_eq!(next_live(&mut replay).await?.timestamp_ms, 0);
     }
     advance(Duration::from_millis(250)).await;
@@ -216,7 +246,7 @@ async fn pause_resume_and_rate_changes_preserve_the_fraction_of_a_gap() -> Resul
     control.set_speed(PlaybackSpeed::X5);
     control.play();
     let resumed = Instant::now();
-    for _ in 0..3 {
+    for _ in frames.iter().filter(|f| f.timestamp_ms == 1000) {
         assert_eq!(next_live(&mut replay).await?.timestamp_ms, 1000);
     }
     check_elapsed(resumed, 150); // 750 media milliseconds at 5x.
@@ -247,12 +277,15 @@ async fn forward_backward_and_eof_seeks_restore_the_exact_prefix() -> Result<()>
     );
     control.play();
     let resumed = Instant::now();
-    assert_eq!(next_live(&mut replay).await?, frames[8]);
+    assert_eq!(
+        Some(&next_live(&mut replay).await?),
+        frames.iter().find(|f| f.timestamp_ms >= 1600)
+    );
     check_elapsed(resumed, 20);
 
     control.seek(1000);
     check_restore(&mut replay, 1000, &frames).await?;
-    for frame in &frames[3..] {
+    for frame in frames.iter().filter(|f| f.timestamp_ms >= 1000) {
         assert_eq!(next_live(&mut replay).await?, *frame);
     }
     assert_eq!(replay.next_event().await?, None);
@@ -272,7 +305,7 @@ async fn seeks_interrupt_pending_deadlines_and_supersede_unfinished_restores() -
     let mut replay = Replay::open(fixtures().join("session.jsonl.zst")).await?;
     let control = replay.control();
     control.play();
-    for _ in 0..3 {
+    for _ in frames.iter().take_while(|f| f.timestamp_ms == 0) {
         next_live(&mut replay).await?;
     }
     let start = Instant::now();

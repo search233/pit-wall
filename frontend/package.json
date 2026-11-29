@@ -1,6 +1,6 @@
 {
   "name": "pit-wall-frontend",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,7 +12,6 @@
   "dependencies": {
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "uplot": "^1.6.32",
     "zustand": "^5.1.0"
   },
   "devDependencies": {

@@ -13,15 +13,18 @@ interface TrailPoint extends Sample {
   connected: boolean
 }
 type Positions = Map<string, Sample>
+export type MapCoverage = 'empty' | 'locating' | 'positions' | 'trail'
 
 // Position and timing channels update independently. Measure age on the session
 // clock so live delay, replay speed, pause and seek all use the same cutoff.
 const maxPositionAgeMs = 1_500
 
-function positions(frame: PitWallFrame | null): Positions {
+export function positions(frame: PitWallFrame | null, onTrackOnly = false): Positions {
   const cars: Positions = new Map()
   if (!frame) return cars
   for (const driver of frame.state.drivers) {
+    if (onTrackOnly && (driver.status === 'in_pit' || driver.status === 'pit_lane_start' ||
+        driver.coordinates?.status?.toLowerCase() === 'offtrack')) continue
     const time = driver.coordinates?.session_time_ms
     if (time == null || time > frame.timestamp_ms || frame.timestamp_ms - time > maxPositionAgeMs)
       continue
@@ -61,7 +64,7 @@ export class TrackHistory {
         this.cars.has(d.number) &&
         d.status !== 'in_pit' &&
         d.status !== 'pit_lane_start' &&
-        d.coordinates?.status !== 'OffTrack',
+        d.coordinates?.status?.toLowerCase() !== 'offtrack',
     )
     const leader = onTrack.find((d) => d.position === 1)
     const ref =
@@ -103,6 +106,11 @@ export class TrackHistory {
     this.lap = lap
     this.lastReference = car
     this.reference = ref?.number ?? ''
+  }
+
+  coverage(): MapCoverage {
+    if (!this.cars.size) return this.trail.length > 1 ? 'trail' : 'empty'
+    return this.trail.length > 1 ? 'positions' : 'locating'
   }
 
   bounds() {

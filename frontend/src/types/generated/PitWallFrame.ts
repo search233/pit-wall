@@ -14,4 +14,4 @@ timestamp: string,
 /**
  * Session-relative time of the latest applied frame, in milliseconds.
  */
-timestamp_ms: number, pit_predictions: { [key in string]: PitExitPrediction }, state: RaceState, };
+timestamp_ms: number, pit_predictions: { [key in string]: PitExitPrediction }, state: RaceState, source_utc?: string, };

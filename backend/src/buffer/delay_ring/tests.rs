@@ -15,6 +15,7 @@ fn frame(sequence: u32) -> Arc<PitWallFrame> {
         pit_predictions: Default::default(),
         sequence,
         timestamp: DateTime::UNIX_EPOCH,
+        source_utc: None,
         // Deliberately run media time backwards to distinguish it from ingestion time.
         timestamp_ms: u64::from(u32::MAX - sequence),
         state: RaceState::default(),

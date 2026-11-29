@@ -57,17 +57,18 @@ jobs:
           cargo test --locked --workspace
           cargo clippy --locked --workspace --all-targets --features portable -- -D warnings
           cargo test --locked --workspace --features portable
+          cargo test --locked --workspace --features portable,public-maps --lib server::maps
 
       - name: Build the standalone executable
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
         run: |
-          cargo build --locked --release -p pit-wall-backend --features portable --target x86_64-pc-windows-msvc
+          cargo build --locked --release -p pit-wall-backend --features portable,public-maps --target x86_64-pc-windows-msvc
           cp target/x86_64-pc-windows-msvc/release/pit-wall-backend.exe PitWall.exe
 
       - name: Test the executable outside the checkout
         shell: pwsh
-        run: ./scripts/test-windows-package.ps1 -ExecutablePath ./PitWall.exe
+        run: ./scripts/test-windows-package.ps1 -ExecutablePath ./PitWall.exe -PublicMapsOnly
 
       - name: Upload the tested executable
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -99,7 +100,9 @@ jobs:
           cat > "$notes" <<EOF
           [直接下载 PitWall.exe（Windows x64）]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag/PitWall.exe)
 
-          双击运行后，维修墙会在默认浏览器打开。程序内置 3 秒演示回放，可点击「播放」体验。
+          双击后即可按赛历预览本周末的赛道并连接实时计时。公开版内置 2026 赛历和赛道轮廓；可从「数据源」打开 3 秒离线演示。
+
+          计时榜用黄、绿、紫标出三段成绩和圈速。车手位置按可用的微分段资料更新；缺少核实边界的局部黄旗显示旗区号。上海、卢赛尔和圣保罗的本地精细标注未随公开版分发。
 
           **此测试版未进行 Windows 代码签名。** Windows SmartScreen 可能显示「未知发布者」，应用程序控制策略也可能阻止启动。请保留设备现有的安全设置。
           EOF

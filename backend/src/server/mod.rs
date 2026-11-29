@@ -24,6 +24,8 @@
 pub mod api;
 #[cfg(feature = "portable")]
 mod assets;
+mod circuit_layout;
+mod maps;
 pub mod playback;
 pub mod ws;
 
@@ -41,7 +43,10 @@ pub fn router() -> Router {
 pub fn service() -> (Router, Playback) {
     let ring = DelayRing::default();
     let playback = Playback::new(ring.clone());
-    let router = api::router(playback.clone()).merge(ws::router(ring));
+    let router = api::router(playback.clone())
+        .merge(ws::router(ring))
+        .merge(circuit_layout::router())
+        .merge(maps::router());
     #[cfg(feature = "portable")]
     let router = router.fallback_service(axum::routing::get(assets::serve));
     (router, playback)

@@ -1,9 +1,10 @@
 //! Project display and strategy data only after all topic patches have merged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::domain::*;
 use super::merger::parse_utc;
+use chrono::{DateTime, FixedOffset, NaiveDateTime, NaiveTime, Timelike, Utc};
 use serde_json::Value;
 
 fn text(value: &Value) -> Option<String> {
@@ -14,6 +15,27 @@ fn text(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+// SessionInfo dates are normally local wall times. Other feed topics already use UTC.
+fn session_start_utc(info: &Value) -> Option<DateTime<Utc>> {
+    let raw = info["StartDate"].as_str()?.trim();
+    if let Ok(utc) = raw.parse::<DateTime<Utc>>() {
+        return Some(utc);
+    }
+    let local = raw.parse::<NaiveDateTime>().ok()?;
+    let offset = info["GmtOffset"].as_str()?.trim();
+    let (sign, time) = if let Some(time) = offset.strip_prefix('-') {
+        (-1, time)
+    } else {
+        (1, offset.strip_prefix('+').unwrap_or(offset))
+    };
+    let seconds = time.parse::<NaiveTime>().ok()?.num_seconds_from_midnight();
+    let offset = FixedOffset::east_opt(sign * i32::try_from(seconds).ok()?)?;
+    local
+        .and_local_timezone(offset)
+        .single()
+        .map(|t| t.to_utc())
+}
+
 fn number(value: &Value) -> Option<f64> {
     value
         .as_f64()
@@ -21,14 +43,14 @@ fn number(value: &Value) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-fn uint(value: &Value) -> Option<u32> {
+pub(super) fn uint(value: &Value) -> Option<u32> {
     value
         .as_u64()
         .and_then(|n| n.try_into().ok())
         .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
-fn boolean(value: &Value) -> Option<bool> {
+pub(super) fn boolean(value: &Value) -> Option<bool> {
     value
         .as_bool()
         .or_else(|| match value.as_str().map(str::trim) {
@@ -42,7 +64,7 @@ fn boolean(value: &Value) -> Option<bool> {
         })
 }
 
-fn indexed(value: &Value) -> Vec<(u32, &Value)> {
+pub(super) fn indexed(value: &Value) -> Vec<(u32, &Value)> {
     match value {
         Value::Array(items) => items
             .iter()
@@ -84,7 +106,71 @@ fn gap(value: &Value) -> Option<Gap> {
         .then_some(Gap::Seconds(f64::from(minutes) * 60.0 + seconds))
 }
 
-fn sectors(value: &Value) -> Vec<Sector> {
+// Official times are decimal seconds or m:ss.fff. Compare integer milliseconds so
+// e.g. 59.9 and 0:59.900 tie, and never rank a missing, deleted or zero time.
+fn timing_ms(value: &Value) -> Option<u64> {
+    if boolean(&value["Deleted"]) == Some(true) {
+        return None;
+    }
+    let raw = value.get("Value").unwrap_or(value).as_str()?.trim();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (seconds, millis) = match raw.split_once('.') {
+        Some((seconds, fraction)) if digits(fraction) && fraction.len() <= 3 => (
+            seconds,
+            fraction.parse::<u64>().ok()? * 10_u64.pow(3 - fraction.len() as u32),
+        ),
+        Some(_) => return None,
+        None => (raw, 0),
+    };
+    let (minutes, seconds) = match seconds.split_once(':') {
+        Some((minutes, seconds)) if digits(minutes) => {
+            (Some(minutes.parse::<u64>().ok()?), seconds)
+        }
+        Some(_) => return None,
+        None => (None, seconds),
+    };
+    if seconds.len() > 2 || !digits(seconds) {
+        return None;
+    }
+    let seconds = seconds.parse::<u64>().ok()?;
+    if minutes.is_some() && seconds >= 60 {
+        return None;
+    }
+    let duration = minutes
+        .unwrap_or(0)
+        .checked_mul(60)?
+        .checked_add(seconds)?
+        .checked_mul(1000)?
+        .checked_add(millis)?;
+    (duration > 0).then_some(duration)
+}
+
+fn timing_color(
+    value: &Value,
+    personal_best: Option<u64>,
+    best_is_overall: bool,
+) -> Option<TimingColor> {
+    let elapsed = timing_ms(value)?;
+    let overall = boolean(&value["OverallFastest"]);
+    if overall == Some(true) {
+        return Some(TimingColor::Purple);
+    }
+    match boolean(&value["PersonalFastest"]) {
+        Some(false) => Some(TimingColor::Yellow),
+        _ if overall.is_none() && best_is_overall && personal_best == Some(elapsed) => {
+            Some(TimingColor::Purple)
+        }
+        Some(true) => Some(TimingColor::Green),
+        None => match elapsed.cmp(&personal_best?) {
+            std::cmp::Ordering::Equal => Some(TimingColor::Green),
+            std::cmp::Ordering::Greater => Some(TimingColor::Yellow),
+            // A correction or a still-pending official best can temporarily trail the live time.
+            std::cmp::Ordering::Less => None,
+        },
+    }
+}
+
+fn sectors(value: &Value, best_sectors: &Value) -> Vec<Sector> {
     indexed(value)
         .into_iter()
         .filter(|(_, v)| v.is_object())
@@ -108,9 +194,19 @@ fn sectors(value: &Value) -> Vec<Sector> {
                     }
                 })
                 .collect();
+            let best = match best_sectors {
+                Value::Array(items) => items.get(index as usize),
+                Value::Object(items) => items.get(&index.to_string()),
+                _ => None,
+            };
             Sector {
                 index,
                 time: text(&sector["Value"]),
+                time_color: timing_color(
+                    sector,
+                    best.and_then(timing_ms),
+                    best.and_then(|entry| uint(&entry["Position"])) == Some(1),
+                ),
                 segments,
             }
         })
@@ -181,7 +277,7 @@ fn pit_start(line: &Value, info: &Value) -> bool {
     })
 }
 
-fn driver(tree: &Value, id: &str) -> DriverState {
+fn driver(tree: &Value, id: &str, session_best_lap: Option<u64>) -> DriverState {
     let info = &tree["DriverList"][id];
     let line = &tree["TimingData"]["Lines"][id];
     let position = uint(&line["Position"]).filter(|p| *p > 0);
@@ -209,6 +305,8 @@ fn driver(tree: &Value, id: &str) -> DriverState {
         .filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|c| format!("#{}", c.to_ascii_uppercase()));
     let lap_time = |v: &Value| text(v.get("Value").unwrap_or(v));
+    let best_lap = timing_ms(&line["BestLapTime"]);
+    let best_is_overall = best_lap.is_some() && best_lap == session_best_lap;
     DriverState {
         number: id.to_owned(),
         abbreviation: text(&info["Tla"]),
@@ -227,14 +325,26 @@ fn driver(tree: &Value, id: &str) -> DriverState {
         interval: gap(&line["IntervalToPositionAhead"]),
         last_lap_time: lap_time(&line["LastLapTime"]),
         best_lap_time: lap_time(&line["BestLapTime"]),
-        sectors: sectors(&line["Sectors"]),
+        last_lap_color: timing_color(&line["LastLapTime"], best_lap, best_is_overall),
+        best_lap_color: best_lap.map(|_| {
+            if best_is_overall {
+                TimingColor::Purple
+            } else {
+                TimingColor::Green
+            }
+        }),
+        mini_sector_passage: None,
+        sectors: sectors(
+            &line["Sectors"],
+            &tree["TimingStats"]["Lines"][id]["BestSectors"],
+        ),
         tyre: tyre(&tree["TimingAppData"]["Lines"][id]["Stints"]),
         coordinates: coordinates(&tree["Position.z"]["Entries"][id]),
         telemetry: telemetry(&tree["CarData.z"]["Cars"][id]),
     }
 }
 
-fn track_flag(tree: &Value) -> TrackFlag {
+pub(super) fn track_flag(tree: &Value) -> TrackFlag {
     if matches!(
         tree["SessionStatus"]["Status"].as_str(),
         Some("Aborted" | "Suspended")
@@ -253,7 +363,11 @@ fn track_flag(tree: &Value) -> TrackFlag {
 }
 
 impl RaceState {
-    pub(super) fn from_tree(tree: &Value) -> Self {
+    pub(super) fn from_tree(
+        tree: &Value,
+        session_clock: Option<SessionClock>,
+        sector_flags: BTreeMap<u32, SectorFlag>,
+    ) -> Self {
         let mut ids = BTreeSet::new();
         for source in [
             &tree["DriverList"],
@@ -266,7 +380,15 @@ impl RaceState {
                 ids.extend(map.keys().filter(|s| s.parse::<u32>().is_ok()));
             }
         }
-        let mut drivers: Vec<_> = ids.into_iter().map(|id| driver(tree, id)).collect();
+        let records = &tree["TimingData"]["Lines"];
+        let session_best_lap = ids
+            .iter()
+            .filter_map(|id| timing_ms(&records[id]["BestLapTime"]))
+            .min();
+        let mut drivers: Vec<_> = ids
+            .into_iter()
+            .map(|id| driver(tree, id, session_best_lap))
+            .collect();
         drivers.sort_by_key(|d| {
             (
                 d.position.unwrap_or(u32::MAX),
@@ -302,9 +424,23 @@ impl RaceState {
         });
         Self {
             session_name: text(&tree["SessionInfo"]["Name"]),
+            session_start_utc: session_start_utc(&tree["SessionInfo"]),
+            session_year: ["StartDate", "Path"].into_iter().find_map(|key| {
+                let prefix = tree["SessionInfo"][key].as_str()?.get(..4)?;
+                prefix
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|year| (1950..=2100).contains(year))
+            }),
+            circuit_key: uint(&tree["SessionInfo"]["Meeting"]["Circuit"]["Key"]),
+            meeting_name: text(&tree["SessionInfo"]["Meeting"]["Name"]),
+            circuit_short_name: text(&tree["SessionInfo"]["Meeting"]["Circuit"]["ShortName"])
+                .or_else(|| text(&tree["SessionInfo"]["Meeting"]["Location"])),
+            session_clock,
             current_lap: uint(&tree["LapCount"]["CurrentLap"]),
             total_laps: uint(&tree["LapCount"]["TotalLaps"]),
             flag: track_flag(tree),
+            sector_flags,
             drivers,
             messages,
             weather,

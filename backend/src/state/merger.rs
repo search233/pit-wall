@@ -2,8 +2,10 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::{Map, Value, json};
 
+use super::clock::Countdown;
 use super::decoder::decode_payload;
-use super::domain::{PitWallFrame, RaceState};
+use super::domain::{DriverStatus, PitWallFrame, RaceState, TrackFlag};
+use super::{mini_sectors::MiniSectorTracker, projection::track_flag, sector_flags::SectorFlags};
 use crate::ingest::{RawFrame, SUBSCRIPTION_SNAPSHOT, SourceEvent};
 
 /// Objects are partial updates. A native array is a snapshot; a subsequent
@@ -170,6 +172,9 @@ fn retain_sample_times(fresh: &mut Value, previous: &Value) {
 
 pub struct RaceStateMachine {
     tree: Value,
+    countdown: Countdown,
+    mini_sectors: MiniSectorTracker,
+    sector_flags: SectorFlags,
     session_revision: u32,
     sequence: u32,
     timestamp_ms: u64,
@@ -179,6 +184,9 @@ impl Default for RaceStateMachine {
     fn default() -> Self {
         Self {
             tree: json!({}),
+            countdown: Countdown::default(),
+            mini_sectors: MiniSectorTracker::default(),
+            sector_flags: SectorFlags::default(),
             session_revision: 0,
             sequence: 0,
             timestamp_ms: 0,
@@ -216,25 +224,86 @@ impl RaceStateMachine {
                     tracing::warn!(%topic, %error, "invalid subscription snapshot channel");
                 }
             }
-            if same_session(&self.tree["SessionInfo"], &fresh["SessionInfo"]) == Some(true) {
-                retain_sample_times(&mut fresh, &self.tree);
-            } else if self.sequence > 0 {
-                self.session_revision = self.session_revision.wrapping_add(1);
+            let same = same_session(&self.tree["SessionInfo"], &fresh["SessionInfo"]) == Some(true);
+            if same && self.tree["ExtrapolatedClock"] == fresh["ExtrapolatedClock"] {
+                self.countdown
+                    .observe_heartbeat(&fresh["Heartbeat"], frame.timestamp_ms);
+            } else {
+                self.countdown = Countdown::snapshot(
+                    &fresh["ExtrapolatedClock"],
+                    &fresh["Heartbeat"],
+                    frame.timestamp_ms,
+                );
             }
+            if same {
+                retain_sample_times(&mut fresh, &self.tree);
+            } else {
+                self.sector_flags = SectorFlags::default();
+                if self.sequence > 0 {
+                    self.session_revision = self.session_revision.wrapping_add(1);
+                }
+            }
+            if matches!(track_flag(&fresh), TrackFlag::Green | TrackFlag::Red) {
+                self.sector_flags.clear(&fresh);
+            } else {
+                self.sector_flags.rebuild(&fresh);
+            }
+            self.mini_sectors = MiniSectorTracker::from_snapshot(&fresh["TimingData"]);
             self.tree = fresh;
         } else {
             if frame.topic == "SessionInfo"
                 && same_session(&self.tree["SessionInfo"], &frame.payload) == Some(false)
             {
                 self.tree = json!({});
+                self.countdown = Countdown::default();
+                self.mini_sectors = MiniSectorTracker::default();
+                self.sector_flags = SectorFlags::default();
                 self.session_revision = self.session_revision.wrapping_add(1);
             }
+            if frame.topic == "TimingData" && frame.timestamp_ms >= self.timestamp_ms {
+                self.mini_sectors.update(
+                    &self.tree["TimingData"],
+                    &frame.payload,
+                    frame.timestamp_ms,
+                    track_flag(&self.tree) != TrackFlag::Red,
+                );
+            }
+            let reset_sector_flags = match frame.topic.as_str() {
+                "TrackStatus" => matches!(
+                    super::projection::uint(&frame.payload["Status"]),
+                    Some(1 | 5)
+                ),
+                "SessionStatus" => matches!(
+                    frame.payload["Status"].as_str(),
+                    Some("Aborted" | "Suspended")
+                ),
+                _ => false,
+            };
+            let has_remaining = frame.payload.get("Remaining").is_some();
             merge_topic(
                 &mut self.tree,
                 &frame.topic,
                 frame.payload,
                 frame.timestamp_ms,
             )?;
+            if reset_sector_flags {
+                self.sector_flags.clear(&self.tree);
+            }
+            match frame.topic.as_str() {
+                "RaceControlMessages" => self.sector_flags.rebuild(&self.tree),
+                "TrackStatus" | "SessionStatus" if track_flag(&self.tree) == TrackFlag::Red => {
+                    self.mini_sectors.clear_passages();
+                }
+                "ExtrapolatedClock" => self.countdown.update(
+                    &self.tree["ExtrapolatedClock"],
+                    has_remaining,
+                    frame.timestamp_ms,
+                ),
+                "Heartbeat" => self
+                    .countdown
+                    .observe_heartbeat(&self.tree["Heartbeat"], frame.timestamp_ms),
+                _ => {}
+            }
         }
         self.sequence = sequence;
         self.timestamp_ms = self.timestamp_ms.max(frame.timestamp_ms);
@@ -242,7 +311,20 @@ impl RaceStateMachine {
     }
 
     pub fn race_state(&self) -> RaceState {
-        RaceState::from_tree(&self.tree)
+        let mut state = RaceState::from_tree(
+            &self.tree,
+            self.countdown.at(self.timestamp_ms),
+            self.sector_flags.current.clone(),
+        );
+        for driver in &mut state.drivers {
+            if matches!(
+                driver.status,
+                DriverStatus::Racing | DriverStatus::Unclassified
+            ) {
+                driver.mini_sector_passage = self.mini_sectors.passage(&driver.number);
+            }
+        }
+        state
     }
 
     pub fn snapshot(&self) -> PitWallFrame {
@@ -260,6 +342,7 @@ impl RaceStateMachine {
         PitWallFrame {
             sequence: self.sequence,
             timestamp: Utc::now(),
+            source_utc: self.countdown.source_utc(self.timestamp_ms),
             timestamp_ms: self.timestamp_ms,
             state,
             pit_predictions,

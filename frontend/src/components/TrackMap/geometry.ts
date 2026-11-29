@@ -12,6 +12,7 @@ export function position(driver: DriverState): Point | null {
   const c = driver.coordinates
   return driver.status !== 'retired' &&
     c &&
+    !(c.x === 0 && c.y === 0 && c.status?.toLowerCase() === 'offtrack') &&
     c.x !== null &&
     c.y !== null &&
     Number.isFinite(c.x) &&

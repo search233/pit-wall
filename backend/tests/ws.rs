@@ -29,6 +29,7 @@ fn frame(sequence: u32) -> Arc<PitWallFrame> {
         pit_predictions: Default::default(),
         sequence,
         timestamp: Utc::now(),
+        source_utc: None,
         timestamp_ms: u64::from(sequence) * 1000,
         state: RaceState::default(),
     })

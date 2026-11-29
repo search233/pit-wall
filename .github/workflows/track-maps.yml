@@ -1,0 +1,63 @@
+name: Refresh race-weekend maps
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'data/maps/**'
+      - 'scripts/map_*.py'
+      - 'scripts/publish_maps.py'
+      - '.github/workflows/track-maps.yml'
+
+concurrency:
+  group: map-data-publisher
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Verify update and hold rules
+        run: python3 -m unittest discover -s scripts -p 'map_*_test.py'
+
+      - name: Open the map-data branch
+        shell: bash
+        run: |
+          if git ls-remote --exit-code --heads origin refs/heads/map-data > /dev/null; then
+            git fetch --depth=1 origin refs/heads/map-data
+            git worktree add -b map-data "$RUNNER_TEMP/map-data" FETCH_HEAD
+          else
+            status=$?
+            [[ $status -eq 2 ]] || exit "$status"
+            git worktree add --orphan -b map-data "$RUNNER_TEMP/map-data"
+          fi
+
+      - name: Check schedule, document revisions, and publishable map packages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/map-tools"
+          "$RUNNER_TEMP/map-tools/bin/pip" install --disable-pip-version-check --only-binary=:all: pypdf==7.2.0
+          "$RUNNER_TEMP/map-tools/bin/python" scripts/publish_maps.py "$RUNNER_TEMP/map-data" --online
+
+      - name: Publish only changed data
+        working-directory: ${{ runner.temp }}/map-data
+        run: |
+          git add -- manifest.json blobs
+          if [[ -f document-state.json ]]; then git add -- document-state.json; fi
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Refresh race-weekend map catalog'
+            git push origin HEAD:refs/heads/map-data
+          fi

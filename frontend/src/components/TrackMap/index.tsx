@@ -1,19 +1,69 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { useRaceStore } from '../../store/useRaceStore'
+import type { PitWallFrame } from '../../types/generated/PitWallFrame'
 import {
   animationFraction,
   interpolate,
   projection,
   type Point,
 } from './geometry'
-import { TrackHistory } from './track'
+import { TrackHistory, positions, type MapCoverage } from './track'
+import { MiniSectorMap, type MapProps } from './MiniSectorMap'
+import { useCircuitLayout } from './useCircuitLayout'
+import { recentPassage, reportedFlags } from './miniSectors'
+import { knownMapEdition, calibratedMapPackage } from './lapPath'
+import { mapContext } from './mapContext'
+import { useMapPackage, useUpcomingEvent } from './useMapPackage'
+import { referenceOutline } from './outline'
 
 function circle(ctx: CanvasRenderingContext2D, p: Point, radius: number) {
   ctx.beginPath()
   ctx.arc(p.x, p.y, radius, 0, Math.PI * 2)
 }
 
-function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
+type CarLabel = { point: Point; text: string; focused: boolean }
+
+function drawLabels(
+  ctx: CanvasRenderingContext2D,
+  labels: CarLabel[],
+  width: number,
+) {
+  const occupied: { left: number; right: number; y: number }[] = []
+  ctx.font = 'bold 11px monospace'
+  ctx.textAlign = 'left'
+  for (const { point, text, focused } of labels) {
+    if (focused) {
+      circle(ctx, point, 8)
+      ctx.strokeStyle = '#78d9ff'
+      ctx.lineWidth = 2
+      ctx.stroke()
+    }
+
+    const size = ctx.measureText(text).width
+    const left = [point.x + 9, point.x - 9 - size].find(
+      (x) =>
+        x >= 2 && x + size <= width - 2 &&
+        !occupied.some((box) =>
+          Math.abs(box.y - point.y) < 13 && x < box.right + 3 && x + size > box.left - 3
+        ),
+    )
+    if (left === undefined) continue
+    occupied.push({ left, right: left + size, y: point.y })
+    ctx.lineWidth = 3
+    ctx.strokeStyle = '#0c131a'
+    ctx.strokeText(text, left, point.y + 3)
+    ctx.fillStyle = focused ? '#a2e4ff' : '#edf2f7'
+    ctx.fillText(text, left, point.y + 3)
+  }
+}
+
+type TrackModel = { history: TrackHistory; frame: PitWallFrame | null; timeline: number }
+
+function animate(
+  canvas: HTMLCanvasElement,
+  lossInput: RefObject<HTMLInputElement | null>,
+  model: RefObject<TrackModel | null>,
+) {
   const ctx = canvas.getContext('2d')
   const background = document.createElement('canvas')
   const base = background.getContext('2d')
@@ -23,12 +73,10 @@ function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
     ratio = 0,
     resized = true,
     animation = 0
-  let timeline = -1
-  let history = new TrackHistory()
-  let lastFrame: ReturnType<typeof useRaceStore.getState>['frame'] = null
+  let lastDrawn: TrackModel | null = null
   let project: ReturnType<typeof projection> | undefined
 
-  function cacheTrack() {
+  function cacheTrack(history: TrackHistory) {
     if (!base) return
     base.setTransform(ratio, 0, 0, ratio, 0, 0)
     base.clearRect(0, 0, width, height)
@@ -46,11 +94,11 @@ function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
       }
     }
     base.lineJoin = base.lineCap = 'round'
-    base.lineWidth = 8
-    base.strokeStyle = '#414954'
+    base.lineWidth = 7
+    base.strokeStyle = '#597184'
     base.stroke()
     base.lineWidth = 3
-    base.strokeStyle = '#20272e'
+    base.strokeStyle = '#223447'
     base.stroke()
     if (history.finish) {
       const [a, b] = history.finish.map(project)
@@ -75,9 +123,10 @@ function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
   function draw(now: number) {
     if (!ctx) return
     animation = requestAnimationFrame(draw)
-    if (width <= 0 || height <= 0) return
+    const current = model.current
+    if (!current || width <= 0 || height <= 0) return
+    const { history, frame } = current
     const s = useRaceStore.getState()
-    const frame = s.frame
     const redraw = resized || ratio !== window.devicePixelRatio
     if (redraw) {
       ratio = window.devicePixelRatio || 1
@@ -85,27 +134,16 @@ function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
       canvas.height = background.height = Math.round(height * ratio)
       resized = false
     }
-    const changed = frame !== lastFrame || timeline !== s.timeline
-    if (changed) {
-      if (!frame || timeline !== s.timeline) history = new TrackHistory()
-      if (frame) history.update(frame, s.previousFrame)
-      lastFrame = frame
-      timeline = s.timeline
+    if (current !== lastDrawn || redraw) {
+      cacheTrack(history)
+      lastDrawn = current
     }
-    if (changed || redraw) cacheTrack()
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.drawImage(background, 0, 0)
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
-    if (!frame || !project || !history.cars.size) {
-      ctx.fillStyle = '#acb4bc'
-      ctx.font = '13px system-ui'
-      ctx.textAlign = 'center'
-      ctx.fillText('等待赛车坐标', width / 2, height / 2)
-      return
-    }
-    ctx.font = 'bold 11px monospace'
-    ctx.textAlign = 'left'
+    if (!frame || !project || !history.cars.size) return
+    const labels: CarLabel[] = []
     const fraction = animationFraction(now, s.receivedAt, s.previousReceivedAt)
     for (const d of frame.state.drivers) {
       const car = history.cars.get(d.number)
@@ -113,28 +151,21 @@ function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
       const p = project(
         interpolate(history.previous.get(d.number), car, fraction),
       )
-      if (d.number === s.focus) {
-        circle(ctx, p, 8)
-        ctx.strokeStyle = '#e5ff8a'
-        ctx.lineWidth = 2
-        ctx.stroke()
-      }
       circle(ctx, p, 4.5)
       ctx.fillStyle = d.team_color ?? '#ddd'
       ctx.fill()
-      ctx.lineWidth = 3
-      ctx.strokeStyle = '#14171b'
-      const label = d.abbreviation ?? d.number
-      ctx.strokeText(label, p.x + 9, p.y + 3)
-      ctx.fillStyle = '#f4f5f7'
-      ctx.fillText(label, p.x + 9, p.y + 3)
+      const label = { point: p, text: d.abbreviation ?? d.number, focused: d.number === s.focus }
+      if (label.focused) labels.unshift(label)
+      else labels.push(label)
     }
-    const seconds = loss.valueAsNumber
+    drawLabels(ctx, labels, width)
+    const loss = lossInput.current
+    const seconds = loss?.valueAsNumber ?? NaN
     if (
       s.focus &&
       history.cars.has(s.focus) &&
       frame.state.flag !== 'red' &&
-      loss.validity.valid &&
+      loss?.validity.valid &&
       Number.isFinite(seconds)
     ) {
       const displayTime = s.previousFrame
@@ -146,11 +177,11 @@ function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
         const p = project(ghost)
         circle(ctx, p, 9)
         ctx.setLineDash([3, 3])
-        ctx.strokeStyle = '#e5ff8a'
+        ctx.strokeStyle = '#78d9ff'
         ctx.lineWidth = 2
         ctx.stroke()
         ctx.setLineDash([])
-        ctx.fillStyle = '#e5ff8a'
+        ctx.fillStyle = '#78d9ff'
         ctx.fillText('PIT', p.x + 11, p.y - 6)
       }
     }
@@ -162,43 +193,140 @@ function animate(canvas: HTMLCanvasElement, loss: HTMLInputElement) {
   }
 }
 
-export const TrackMap = memo(function TrackMap() {
+function PositionMap({ live, ...mapProps }: MapProps & { live: boolean }) {
+  const { name, remote } = mapProps
   const canvas = useRef<HTMLCanvasElement>(null)
   const loss = useRef<HTMLInputElement>(null)
+  const model = useRef<TrackModel | null>(null)
+  const [coverage, setCoverage] = useState<MapCoverage>('empty')
+  const [focusLabel, setFocusLabel] = useState<string | null>(null)
   const [seconds, setSeconds] = useState('21.0')
+  const disconnected = useRaceStore((s) => s.connection !== 'connected' || s.status?.connection_status !== 'connected')
+  const hasRecentPassage = useRaceStore(({ frame }) => coverage === 'trail' && !!frame
+    && frame.state.flag !== 'red'
+    && frame.state.drivers.some((d) => recentPassage(d, frame.timestamp_ms) !== null))
+  const hasTrack = coverage !== 'empty' && !hasRecentPassage && !(remote && coverage === 'trail')
+  const onReference = useRaceStore(({ frame }) => {
+    if (!remote || !hasTrack) return false
+    for (const sample of positions(frame, true).values()) {
+      if (remote.pointAtCoordinates(sample.x, sample.y)) return true
+    }
+    return false
+  })
+
   useEffect(() => {
-    if (canvas.current && loss.current)
-      return animate(canvas.current, loss.current)
+    // Track frames even before the first coordinate arrives and while the tab is hidden.
+    function capture() {
+      const { frame, previousFrame, timeline, focus } = useRaceStore.getState()
+      const previous = model.current
+      if (!previous || previous.frame !== frame || previous.timeline !== timeline) {
+        const history = frame && previous?.timeline === timeline ? previous.history : new TrackHistory()
+        if (frame) history.update(frame, previousFrame)
+        model.current = { history, frame, timeline }
+        setCoverage(history.coverage())
+      }
+      const driver = focus && model.current?.history.cars.has(focus)
+        ? frame?.state.drivers.find((d) => d.number === focus)
+        : null
+      setFocusLabel(driver ? driver.abbreviation ?? '#' + driver.number : null)
+    }
+    const unsubscribe = useRaceStore.subscribe(capture)
+    capture()
+    return unsubscribe
   }, [])
-  return (
-    <section className="panel circuit">
-      <header className="panel-head">
-        <div>
-          <small>TRACK POSITION</small>
-          <h2>实时赛道图</h2>
-        </div>
+
+  useEffect(() => {
+    if (hasTrack && !onReference && canvas.current) return animate(canvas.current, loss, model)
+  }, [hasTrack, onReference])
+
+  const hasCars = coverage === 'positions' || coverage === 'locating'
+  const tools = hasCars && focusLabel && (
+    <footer className="map-tools">
+      <div className="map-key" aria-label="赛道图图例">
+        <span className="map-focus-label" title={`焦点车手 · ${focusLabel}`}>
+          <i className="map-focus" aria-hidden="true" />
+          <span className="sr-only">焦点车手 </span>{focusLabel}
+        </span>
+        <span><i className="map-ghost" aria-hidden="true" />预测出站</span>
+        {!onReference && <span><i className="map-finish" aria-hidden="true" />估算起终线</span>}
+      </div>
+      <details className="map-settings">
+        <summary aria-label="赛道图设置">设置</summary>
         <label className="pit-loss">
-          进站耗时 (s)
-          <input
-            ref={loss}
-            type="number"
-            min="0"
-            max="60"
-            step="0.1"
-            value={seconds}
-            onChange={(e) => setSeconds(e.target.value)}
-          />
+          <span>进站耗时</span>
+          <span className="pit-loss-value">
+            <input
+              ref={loss}
+              aria-label="进站耗时（秒）"
+              type="number"
+              min="0"
+              max="60"
+              step="0.1"
+              value={seconds}
+              onChange={(e) => setSeconds(e.target.value)}
+            />
+            <span aria-hidden="true">s</span>
+          </span>
         </label>
+      </details>
+    </footer>
+  )
+  if (!hasTrack || onReference) {
+    const measured = onReference ? { tools, ghost: (number: string, time: number) => {
+      const input = loss.current
+      if (!input?.validity.valid || !Number.isFinite(input.valueAsNumber)) return null
+      return model.current?.history.ghost(number, time - input.valueAsNumber * 1000) ?? null
+    } } : undefined
+    return <MiniSectorMap {...mapProps} measured={measured} />
+  }
+  const flags = reportedFlags(mapProps.frame)
+  const message = live && disconnected ? '实时源已断开 · 显示上次收到的位置和轨迹'
+    : coverage === 'locating' ? '已定位，正在累积赛道轨迹'
+    : coverage === 'trail' ? '已记录轨迹 · 等待新的赛车坐标' : null
+  return (
+    <section id="track-map" className="panel circuit" aria-labelledby="track-title">
+      <header className="panel-head">
+        <h2 id="track-title">{live ? '实时赛道图' : '回放赛道图'}</h2>
+        {name && <span className="map-place" title={name}>{name}</span>}
       </header>
-      <canvas
-        ref={canvas}
-        className="track-canvas"
-        role="img"
-        aria-label="实时赛车位置、焦点车手和进站幽灵车"
-      />
-      <footer className="map-key">
-        轨迹按实测坐标绘制，横线为圈数变化时估算的发车线。虚线圈按焦点车手近期轨迹估算出站位置。
-      </footer>
+      <div className="track-stage">
+        <canvas ref={canvas} className="track-canvas" role="img" aria-label="实测赛车位置与行驶轨迹" />
+        {message && <p className="map-caption" role="status">{message}</p>}
+      </div>
+      {flags.length > 0 && <p className="map-flag-summary" role="status">
+        {flags.map((flag) => flag.description + '（位置未核实）').join(' · ')}
+      </p>}
+      {tools}
     </section>
   )
+}
+
+export const TrackMap = memo(function TrackMap() {
+  const frame = useRaceStore((s) => s.frame)
+  const idle = useRaceStore((s) => s.status?.mode === 'replay' && !s.status.file && s.status.phase === 'empty')
+  const mode = useRaceStore((s) => s.status?.mode)
+  const mapMode = idle ? undefined : mode
+  const subscribed = useRaceStore((s) => s.status?.subscribed_channels?.includes('Position.z') === true)
+  const upcoming = useUpcomingEvent(mapMode !== 'replay')
+  const { name: sessionName, year, circuitKey, meeting, preview, frame: mapFrame } = mapContext(idle ? null : frame, mapMode, upcoming, Date.now())
+  const frameUtc = mapFrame ? mapFrame.source_utc ??
+    (mode === 'live' ? mapFrame.timestamp : mapFrame.state.session_start_utc ?? null) : null
+  const unknownTime = !!mapFrame && frameUtc === null
+  const edition = knownMapEdition(year, circuitKey, sessionName)
+  const mapKey = circuitKey ?? edition?.circuit_key ?? null
+  const { version, allowArchive, catalog } = useMapPackage(year, unknownTime ? null : mapKey, frameUtc)
+  // The server also has an offline catalog and may already have revoked a bundled zone.
+  // Until it answers for this instant, draw only the reference outline.
+  const name = version?.venue ?? edition?.venue ?? sessionName
+  const reference = useMemo(() => referenceOutline(name, year), [name, year])
+  const outline = reference?.outline ?? null
+  const localPath = useMemo(() => calibratedMapPackage(outline, year, version), [outline, year, version])
+  const archiveKey = allowArchive && !preview ? mapKey : null
+  const { map: remote, loading } = useCircuitLayout(year, archiveKey, meeting)
+  const props = { name, year, frame: mapFrame, preview, localPath, version, remote, loading, reference, catalog }
+  if (preview || version) return <MiniSectorMap {...props} />
+  if (mode === 'replay' || (mode === 'live' && subscribed)) {
+    return <PositionMap key={`${mode}/${year}/${circuitKey ?? name}`} {...props} live={mode === 'live'} />
+  }
+  return <MiniSectorMap {...props} />
 })

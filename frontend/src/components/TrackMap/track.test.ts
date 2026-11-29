@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { TrackHistory } from './track'
+import { circuitOutline } from './outline'
 import type { DriverState } from '../../types/generated/DriverState'
 import type { PitWallFrame } from '../../types/generated/PitWallFrame'
 
@@ -23,11 +24,17 @@ function snapshot(
     pit_predictions: {},
     state: {
       session_name: null,
+      session_year: null,
+      circuit_short_name: null,
+      circuit_key: null,
+      meeting_name: null,
+      session_clock: null,
       current_lap: lap,
       total_laps: null,
       flag: 'green',
       drivers: [driver],
       messages: [],
+      sector_flags: {},
       weather: null,
     },
   }
@@ -99,4 +106,34 @@ it('rejects impossible historical motion and uses an observed position for spars
   expect(h.ghost('44', 3100)?.x).toBe(1810)
   h.update(snapshot(4200, 6000, 1), sparse)
   expect(h.ghost('44', 4100)).toBeNull()
+})
+
+it('keeps the measured trail visible when car fixes lapse and ignores off-track zero placeholders', () => {
+  const h = new TrackHistory()
+  const first = snapshot(0, 30, 2)
+  const next = snapshot(300, 80, 2)
+  expect(h.coverage()).toBe('empty')
+  h.update(first, null)
+  expect(h.coverage()).toBe('locating')
+  h.update(next, first)
+  expect(h.coverage()).toBe('positions')
+  h.update(snapshot(2500, 80, 2, '44', 300), next)
+  expect(h.coverage()).toBe('trail')
+  const invalid = snapshot(2600, 0, 2)
+  Object.assign(invalid.state.drivers[0].coordinates!, { y: 0, status: 'OFFTRACK' })
+  h.update(invalid, null)
+  expect(h.cars.size).toBe(0)
+  expect(h.trail.length).toBe(2)
+})
+
+it('only matches an offline outline for a known venue in a supported season', () => {
+  const lusail = circuitOutline('Lusail', 2026)
+  expect(lusail?.path.startsWith('M')).toBe(true)
+  expect(circuitOutline('Losail', 2026)).toBe(lusail)
+  expect(circuitOutline('Lusail International Circuit', 2026)).toBe(lusail)
+  expect(circuitOutline('São Paulo', 2025)).toBe(circuitOutline('Interlagos', 2025))
+  expect(circuitOutline('Madrid', 2025)).toBeNull()
+  expect(circuitOutline('Lusail', 1990)).toBeNull()
+  expect(circuitOutline('Lusail', null)).toBeNull()
+  expect(circuitOutline('Synthetic race', 2026)).toBeNull()
 })

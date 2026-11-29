@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([Parameter(Mandatory)][string] $ExecutablePath)
+param([Parameter(Mandatory)][string] $ExecutablePath, [switch] $PublicMapsOnly)
 
 $ErrorActionPreference = 'Stop'
 $source = Get-Item -LiteralPath $ExecutablePath
@@ -34,9 +34,15 @@ try {
 
     $statusUrl = $url + 'api/status'
     $status = Invoke-RestMethod -Uri $statusUrl -NoProxy -TimeoutSec 5
-    if ($status.phase -ne 'paused' -or $status.position_ms -ne 0 -or $status.duration_ms -ne 3000) {
-        throw 'The embedded demo was not ready at startup.'
-    }
+    if ($status.mode -ne 'live') { throw 'The portable dashboard must start in live preview mode.' }
+    $preview = Invoke-RestMethod -Uri ($url + 'api/maps/upcoming?at=2026-03-12T12:00:00Z') -NoProxy -TimeoutSec 5
+    if ($preview.circuit_key -ne 49) { throw 'The standalone pre-race Shanghai map is unavailable.' }
+    $map = Invoke-WebRequest -Uri ($url + 'api/maps/layout?year=2026&circuit_key=49&at=2026-03-12T23:00:00Z') -SkipHttpErrorCheck -NoProxy -TimeoutSec 5
+    if ($map.StatusCode -eq 200) {
+        if (($map.Content | ConvertFrom-Json).corners.Count -ne 16) { throw 'The Shanghai map is missing its corners.' }
+    } elseif (!$PublicMapsOnly -or $map.StatusCode -ne 404) { throw 'Cannot read the expected map catalog.' }
+    $status = Invoke-RestMethod -Method Post -Uri ($url + 'api/replay/load') -ContentType 'application/json' -Body '{"path":"fixtures/session.jsonl.zst"}' -NoProxy -TimeoutSec 15
+    if ($status.phase -ne 'paused' -or $status.duration_ms -ne 3000) { throw 'The bundled demo could not be loaded.' }
     Invoke-RestMethod -Method Post -Uri ($url + 'api/replay/play') -NoProxy -TimeoutSec 5 | Out-Null
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {

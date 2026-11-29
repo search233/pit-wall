@@ -1,0 +1,20 @@
+{
+  "2026/14.json": {
+    "year": 2026,
+    "circuit_key": 14,
+    "revision": "2026-14-r1",
+    "effective_from": "2026-11-05T22:18:00Z"
+  },
+  "2026/49.json": {
+    "year": 2026,
+    "circuit_key": 49,
+    "revision": "2026-49-r1",
+    "effective_from": "2026-03-12T08:59:00Z"
+  },
+  "2026/150.json": {
+    "year": 2026,
+    "circuit_key": 150,
+    "revision": "2026-150-r1",
+    "effective_from": "2026-11-26T18:08:00Z"
+  }
+}

@@ -1,6 +1,11 @@
+import type { CSSProperties } from 'react'
 import { useRaceStore } from '../../store/useRaceStore'
-import { clock, formatGap, formatLap, missing } from '../../format'
+import { liveSourceRunning } from '../../store/sourceStatus'
+import { formatGap, formatLap, missing } from '../../format'
 import type { DriverState } from '../../types/generated/DriverState'
+import type { TimingColor } from '../../types/generated/TimingColor'
+import type { SegmentColor } from '../../types/generated/SegmentColor'
+import './timing.css'
 
 const tyres: Record<string, string> = {
   SOFT: 'S',
@@ -9,30 +14,138 @@ const tyres: Record<string, string> = {
   INTERMEDIATE: 'I',
   WET: 'W',
 }
+
+const segmentLabels: Record<SegmentColor, string> = {
+  purple: '全场最快',
+  green: '个人最快',
+  yellow: '慢于个人最快',
+  pit_lane: '维修区',
+  unset: '无数据',
+  unknown: '未知状态',
+}
+
+function TimeValue({ label, value, color, className = '' }: {
+  label: string
+  value: string
+  color?: TimingColor | null
+  className?: string
+}) {
+  const grade = value !== missing ? color : null
+  const description = grade ? segmentLabels[grade] : null
+  return (
+    <span className={`timing-value ${className}`} data-time-color={grade ?? undefined}
+      title={[label, value, description].filter(Boolean).join(' · ')}>
+      <span className="sr-only">{label} </span>{value}
+      {description && <span className="sr-only">，{description}</span>}
+    </span>
+  )
+}
+
 function Segments({ driver }: { driver: DriverState }) {
   return (
-    <div className="segments" aria-label="微型计时段">
+    <span className="timing-sectors">
       {[0, 1, 2].map((index) => {
         const sector = driver.sectors.find((s) => s.index === index)
         const blocks = new Map(sector?.segments.map((s) => [s.index, s.color]))
-        const count =
-          sector?.segments.reduce(
-            (n, s) => Math.max(n, Math.min(48, s.index + 1)),
-            8,
-          ) ?? 8
+        const count = sector?.segments.reduce(
+          (n, s) => Math.max(n, Math.min(48, s.index + 1)), 8,
+        ) ?? 8
         return (
-          <span key={index} className="sector">
-            {Array.from({ length: count }, (_, i) => (
-              <i
-                key={i}
-                className={'seg ' + (blocks.get(i) ?? 'unset')}
-                title={`S${index + 1} · ${i + 1} · ${blocks.get(i) ?? '无数据'}`}
-              />
-            ))}
+          <span key={index} className="timing-sector">
+            <span className="timing-strip">
+              {Array.from({ length: count }, (_, i) => {
+                const color = blocks.get(i) ?? 'unset'
+                return <i key={i} className={'timing-block ' + color}
+                  title={`S${index + 1} · ${i + 1} · ${segmentLabels[color]}`} />
+              })}
+            </span>
+            <TimeValue className="timing-sector-time" label={`S${index + 1}`}
+              value={sector?.time ?? missing} color={sector?.time_color} />
           </span>
         )
       })}
+    </span>
+  )
+}
+
+type TimingColumns = { telemetry: boolean; gap: boolean; interval: boolean }
+
+function TimingHeading({ columns }: { columns: TimingColumns }) {
+  const gapTitle = [columns.gap && '距领跑者', columns.interval && '距前车'].filter(Boolean).join(' / ')
+  const gapLabel = [columns.gap && 'GAP', columns.interval && 'INT'].filter(Boolean).join(' / ')
+  return (
+    <div className="timing-column">
+      <div className="timing-line timing-heading">
+        <span className="timing-driver"><span className="timing-pos">排名</span><span>车手</span></span>
+        {columns.telemetry && <span className="timing-speed">速度 / 挡位</span>}
+        {gapLabel && <span className="timing-gaps" title={gapTitle}>{gapLabel}</span>}
+        <span className="timing-laps">上圈 / 最快</span>
+        <span className="timing-sectors"><span>S1</span><span>S2</span><span>S3</span></span>
+        <span className="timing-tyre">轮胎 / 进站</span>
+      </div>
     </div>
+  )
+}
+
+function TimingRow({ driver, columns, selected, select }: {
+  driver: DriverState
+  columns: TimingColumns
+  selected: boolean
+  select: (number: string) => void
+}) {
+  const telemetry = driver.telemetry
+  const gear = telemetry?.gear
+  const compound = driver.tyre?.compound?.toUpperCase()
+  const tyre = (compound && tyres[compound]) || '?'
+  const status = driver.status === 'retired' ? 'DNF'
+    : driver.status === 'in_pit' || driver.status === 'pit_lane_start' ? 'PIT'
+    : driver.status === 'stopped' ? 'STOP' : null
+  return (
+    <li className="timing-column">
+      <button type="button" className="timing-line timing-row" aria-pressed={selected}
+        style={{ '--team-color': driver.team_color ?? '#8b99a6' } as CSSProperties}
+        onClick={() => select(driver.number)}>
+        <span className="timing-driver">
+          <span className="timing-pos" data-position={driver.position}>
+            <span className="sr-only">排名 </span>{driver.position ?? missing}
+          </span>
+          <span className="timing-identity" title={[driver.full_name, driver.team_name].filter(Boolean).join(' · ')}>
+            <strong className="timing-code">{driver.abbreviation ?? '#' + driver.number}</strong>
+            <span className="timing-secondary">
+              {status ? <span className="timing-status">{status}</span>
+                : driver.team_name ?? (driver.abbreviation ? '#' + driver.number : missing)}
+            </span>
+          </span>
+        </span>
+        {columns.telemetry && (
+          <span className="timing-speed">
+            <span><span className="sr-only">速度 </span>{telemetry?.speed_kph ?? missing}<small> km/h</small></span>
+            <small className="timing-gear">挡位 <b>{gear === 0 ? 'N' : gear === -1 ? 'R' : gear ?? missing}</b></small>
+          </span>
+        )}
+        {(columns.gap || columns.interval) && (
+          <span className="timing-gaps">
+            {columns.gap && <span><span className="sr-only">距领跑者 </span>
+              {driver.position === 1 ? 'LEAD' : formatGap(driver.gap_to_leader)}</span>}
+            {columns.interval && <span className={columns.gap ? 'timing-secondary' : undefined}>
+              <span className="sr-only">距前车 </span>{formatGap(driver.interval)}</span>}
+          </span>
+        )}
+        <span className="timing-laps">
+          <TimeValue label="上一圈" value={formatLap(driver.last_lap_time)} color={driver.last_lap_color} />
+          <TimeValue className="timing-secondary" label="最快圈" value={formatLap(driver.best_lap_time)}
+            color={driver.best_lap_color} />
+        </span>
+        <Segments driver={driver} />
+        <span className="timing-tyre">
+          <span className="timing-tyre-line" title={compound}>
+            <b className={'timing-compound tyre-' + tyre}><span className="sr-only">轮胎 </span>{tyre}</b>
+            <span><span className="sr-only">胎龄 </span>{driver.tyre?.age_laps ?? missing}<small> 圈</small></span>
+          </span>
+          <span className="timing-secondary"><span className="sr-only">进站 </span>{driver.pit_stops ?? missing} 停</span>
+        </span>
+      </button>
+    </li>
   )
 }
 
@@ -41,187 +154,50 @@ export function TimingTower() {
   const focus = useRaceStore((s) => s.focus)
   const select = useRaceStore((s) => s.selectFocus)
   const drivers = frame?.state.drivers ?? []
+  const status = useRaceStore((s) => s.status)
+  const canShowTelemetry = status?.mode === 'replay' || (
+    liveSourceRunning(status) && status?.connection_status === 'connected' &&
+    status.subscribed_channels.includes('CarData.z')
+  )
+  const replay = status?.mode === 'replay'
+  const columns: TimingColumns = {
+    telemetry: canShowTelemetry && drivers.some((d) => d.telemetry?.speed_kph != null || d.telemetry?.gear != null),
+    // P1's zero is implied by its rank and does not establish gap coverage.
+    gap: replay || drivers.some((d) => d.position !== 1 && Number.isFinite(d.gap_to_leader?.value)),
+    interval: replay || drivers.some((d) => Number.isFinite(d.interval?.value)),
+  }
+  const split = drivers.length >= 10
   return (
-    <section className="panel tower">
+    <section id="timing" className={'panel tower timing-tower' + (split ? ' timing-full-grid' : '')}
+      aria-labelledby="timing-title" data-telemetry={columns.telemetry} data-gaps={columns.gap || columns.interval}>
       <header className="panel-head">
-        <div>
-          <small>LIVE CLASSIFICATION</small>
-          <h2>计分塔</h2>
-        </div>
-        <span className="counter">{drivers.length} 台赛车</span>
+        <h2 id="timing-title">车手计时榜</h2>
+        <span className="timing-count">{drivers.length} 台赛车</span>
       </header>
-      <div className="table-scroll">
-        <table>
-          <thead>
-            <tr>
-              {[
-                '排名',
-                '车手',
-                'GAP',
-                'INT',
-                '上一圈',
-                '最快圈',
-                '微型计时段',
-                '轮胎 / 胎龄',
-                '进站',
-              ].map((h) => (
-                <th key={h}>{h}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {drivers.map((d) => {
-              const tyre = tyres[d.tyre?.compound?.toUpperCase() ?? ''] ?? '?'
-              return (
-                <tr
-                  key={d.number}
-                  className={d.number === focus ? 'selected' : ''}
-                  onClick={() => select(d.number)}
-                >
-                  <td>{d.position ?? missing}</td>
-                  <td>
-                    <button
-                      className="driver"
-                      aria-pressed={d.number === focus}
-                      style={{ borderColor: d.team_color ?? '#777' }}
-                      onClick={() => select(d.number)}
-                    >
-                      {d.abbreviation ?? '#' + d.number}
-                    </button>
-                    {(d.status === 'retired' ||
-                      d.status === 'in_pit' ||
-                      d.status === 'pit_lane_start') && (
-                      <b className="tag">
-                        {d.status === 'retired' ? 'DNF' : 'PIT'}
-                      </b>
-                    )}
-                  </td>
-                  <td>
-                    {d.position === 1 ? 'LEAD' : formatGap(d.gap_to_leader)}
-                  </td>
-                  <td>{formatGap(d.interval)}</td>
-                  <td>{formatLap(d.last_lap_time)}</td>
-                  <td>{formatLap(d.best_lap_time)}</td>
-                  <td>
-                    <Segments driver={d} />
-                  </td>
-                  <td>
-                    <b className={'tyre tyre-' + tyre}>{tyre}</b>{' '}
-                    {d.tyre?.age_laps ?? missing}
-                  </td>
-                  <td>{d.pit_stops ?? missing}</td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
-      </div>
-      {!drivers.length && (
+      {drivers.length > 0 ? (
+        <>
+          <div className="timing-headings" aria-hidden="true">
+            <TimingHeading columns={columns} />
+            {split && <TimingHeading columns={columns} />}
+          </div>
+          <ol className="timing-entries" aria-label="车手排名"
+            style={{ '--timing-rows': Math.ceil(drivers.length / 2) } as CSSProperties}>
+            {drivers.map((driver) => <TimingRow key={driver.number} driver={driver} columns={columns}
+              selected={driver.number === focus} select={select} />)}
+          </ol>
+        </>
+      ) : (
         <div className="empty-grid">
           <strong>等待车手计时数据</strong>
-          <p>载入录制或连接数据源后，排名将在这里更新。</p>
+          <p>载入回放或连接实时数据源后显示排名。</p>
         </div>
       )}
-      <footer className="tower-key">
-        <span>
-          <i className="seg purple" />
-          全场最快
-        </span>
-        <span>
-          <i className="seg green" />
-          个人最快
-        </span>
-        <span>
-          <i className="seg yellow" />
-          慢于个人最快
-        </span>
-        <span>
-          <i className="seg unset" />
-          无数据
-        </span>
-        <time>{frame ? clock(frame.timestamp_ms) : '--:--:--'}</time>
-      </footer>
-    </section>
-  )
-}
-
-export function Strategy() {
-  const { frame, focus, comparison, compare } = useRaceStore()
-  const driver = frame?.state.drivers.find((d) => d.number === focus)
-  const predicted = focus ? frame?.pit_predictions?.[focus] : null
-  const other = frame?.state.drivers.find((d) => d.number === comparison)
-  return (
-    <section className="panel strategy">
-      <header className="panel-head">
-        <div>
-          <small>PIT STRATEGY</small>
-          <h2>出站预测</h2>
-        </div>
-        <strong className="driver-code">
-          {driver?.abbreviation ?? driver?.number ?? missing}
-        </strong>
-      </header>
-      <div className="prediction">
-        <div>
-          <label>预计出站位置</label>
-          <strong>
-            {predicted ? 'P' + predicted.projected_position : missing}
-          </strong>
-        </div>
-        <div>
-          <label>进站损失</label>
-          <b>
-            21.0 <em>s</em>
-          </b>
-        </div>
-      </div>
-      <div className="neighbors">
-        {(['ahead', 'behind'] as const).map((side, i) => {
-          const n = predicted?.[side]
-          const abbrev = frame?.state.drivers.find(
-            (d) => d.number === n?.driver_number,
-          )?.abbreviation
-          return (
-            <div key={side}>
-              <label>{i ? '后车' : '前车'}</label>
-              <b>{abbrev ?? n?.driver_number ?? missing}</b>
-              <span>
-                {n
-                  ? n.gap_seconds === null
-                    ? n.lap_difference + 'L'
-                    : n.gap_seconds.toFixed(3) + 's'
-                  : missing}
-              </span>
-            </div>
-          )
-        })}
-      </div>
-      <div className="comparison">
-        <label htmlFor="compare">遥测对比</label>
-        <select
-          id="compare"
-          value={comparison ?? ''}
-          onChange={(e) => compare(e.target.value || null)}
-        >
-          <option value="">选择对比车手</option>
-          {frame?.state.drivers
-            .filter((d) => d.number !== focus)
-            .map((d) => (
-              <option key={d.number} value={d.number}>
-                {d.abbreviation ?? d.number}
-              </option>
-            ))}
-        </select>
-      </div>
-      {other && (
-        <div className="telemetry">
-          {[driver, other].map((d) => (
-            <span key={d?.number}>
-              {d?.abbreviation ?? d?.number}{' '}
-              <b>{d?.telemetry?.speed_kph ?? missing}</b> km/h
-            </span>
+      {drivers.length > 0 && (
+        <footer className="timing-legend" aria-label="计时成绩与微型计时段颜色">
+          {(['purple', 'green', 'yellow', 'pit_lane', 'unset'] as const).map((color) => (
+            <span key={color}><i className={'timing-block ' + color} />{segmentLabels[color]}</span>
           ))}
-        </div>
+        </footer>
       )}
     </section>
   )

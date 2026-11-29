@@ -30,8 +30,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const PING_PERIOD: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-pub const PUBLIC_CHANNELS: [&str; 9] = [
+pub const PUBLIC_CHANNELS: [&str; 12] = [
     "TimingData",
+    "TimingStats",
+    "ExtrapolatedClock",
+    "Heartbeat",
     "TimingAppData",
     "TrackStatus",
     "RaceControlMessages",

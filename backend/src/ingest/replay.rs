@@ -286,13 +286,6 @@ impl Replay {
         Ok(last)
     }
 
-    pub(crate) async fn prime(&mut self) -> Result<bool> {
-        if self.pending.is_none() {
-            self.pending = self.recording.read_frame().await?;
-        }
-        Ok(self.pending.is_some())
-    }
-
     async fn rewind_to(&mut self, seek_id: u64) -> Result<()> {
         self.recording
             .rewind()

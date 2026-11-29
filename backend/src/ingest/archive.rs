@@ -17,8 +17,9 @@ use super::recorder::encode_record;
 use super::replay::MAX_RECORD_BYTES;
 
 /// Also defines the tie-break order for frames with the same timestamp.
-pub const TOPICS: [&str; 10] = [
+pub const TOPICS: [&str; 12] = [
     "TimingData",
+    "TimingStats",
     "TimingAppData",
     "TrackStatus",
     "RaceControlMessages",
@@ -26,6 +27,7 @@ pub const TOPICS: [&str; 10] = [
     "DriverList",
     "SessionInfo",
     "LapCount",
+    "ExtrapolatedClock",
     "Position.z",
     "CarData.z",
 ];
@@ -109,9 +111,14 @@ pub async fn download_archive(
             .map_err(|_| anyhow!("invalid session directory URL"))?
             .pop_if_empty()
             .push(&name);
-        download_file(client, url, &staging.path().join(&name))
-            .await
-            .with_context(|| format!("downloading {name}"))?;
+        download_file(
+            client,
+            url,
+            &staging.path().join(&name),
+            matches!(topic, "TimingStats" | "ExtrapolatedClock"),
+        )
+        .await
+        .with_context(|| format!("downloading {name}"))?;
     }
 
     let (staging, count) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -126,8 +133,21 @@ pub async fn download_archive(
     Ok(count)
 }
 
-async fn download_file(client: &Client, url: Url, path: &Path) -> Result<()> {
+async fn download_file(client: &Client, url: Url, path: &Path, optional: bool) -> Result<()> {
     let response = client.get(url).send().await?;
+    // Older or restricted archives may carry TimingData without sector statistics or the session clock.
+    if optional
+        && matches!(
+            response.status(),
+            StatusCode::NOT_FOUND
+                | StatusCode::GONE
+                | StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+        )
+    {
+        tokio::fs::File::create(path).await?;
+        return Ok(());
+    }
     if official_archive(response.url())
         && matches!(
             response.status(),
